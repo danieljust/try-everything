@@ -1,3 +1,5 @@
+# Python packages only. Also needed, see README.md: Kokoro model files in models/
+# and the Free-LLM router (Node.js) with a Google AI Studio key.
 faster-whisper
 numpy
 sounddevice
