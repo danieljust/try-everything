@@ -93,6 +93,10 @@ Set `FREE_LLM_API_KEY` only to override it.
 
 macOS asks once to let the terminal use the microphone.
 
+## Tools the model can call
+
+The model can call three functions, defined in `voice.py` in the `TOOLS` table: `get_current_time`, `calculate` (arithmetic only, evaluated safely) and `add_calendar_event`, which appends a row (day, time, title) to `calendar.md`, for example after "book 12pm Thursday for lunch with Stefan". Each call is printed as `[tool] name(args) -> result`. To add one, write a function and add an entry to `TOOLS` with a description and a parameter schema. Tool calling needs a model that supports it; the Gemini route does.
+
 ## Troubleshooting
 
 | Message | Cause |
