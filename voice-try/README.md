@@ -6,7 +6,7 @@ Ask a question out loud and hear the answer. Run `voice.py`, press Enter, speak,
 your voice -> Whisper (local) -> text -> Free-LLM router -> Gemini -> text -> Kokoro (local) -> speech
 ```
 
-Only the text of your question leaves your machine. Your voice stays on it.
+Your voice never leaves your machine. The text of your question and the answer go to the model provider, and, if you turn on tracing (below), to Langfuse as well.
 
 ## Everything needed for a fully working setup
 
@@ -96,6 +96,32 @@ macOS asks once to let the terminal use the microphone.
 ## Tools the model can call
 
 The model can call three functions, defined in `voice.py` in the `TOOLS` table: `get_current_time`, `calculate` (arithmetic only, evaluated safely) and `add_calendar_event`, which appends a row (day, time, title) to `calendar.md`, for example after "book 12pm Thursday for lunch with Stefan". Each call is printed as `[tool] name(args) -> result`. To add one, write a function and add an entry to `TOOLS` with a description and a parameter schema. Tool calling needs a model that supports it; the Gemini route does.
+
+## Tracing with Langfuse (optional)
+
+Every turn is traced to [Langfuse](https://langfuse.com), so you can see what was heard, which model answered, which tools ran, and how many tokens it cost. Without keys the app runs exactly as before and tracing is switched off.
+
+1. Create a Langfuse project (cloud or self-hosted) and an API key pair under **Settings > API Keys**.
+2. `cp .env.example .env` and fill in the three values. `.env` is git-ignored. Never paste keys into chat or commit them.
+3. Run `voice.py` as usual.
+
+What a trace looks like, following Langfuse's [best practices](https://langfuse.com/docs/observability/best-practices):
+
+```
+voice-turn                  one trace per spoken question; input = what you said, output = the answer
+├── transcribe-speech       Whisper
+├── answer-question         agent: the tool loop
+│   ├── generate-response   one generation per model call: model, tokens, reasoning
+│   ├── <tool name>         one per tool call, with its arguments and result
+│   └── generate-response
+└── speak-answer            Kokoro or macOS say
+```
+
+All turns of one run share a session (`voice-<id>`), and the model's earlier messages are repeated in each generation's input so the session reads as a conversation. Environment defaults to `development`; set `LANGFUSE_TRACING_ENVIRONMENT` to change it.
+
+**Privacy:** with tracing on, your transcribed questions, the answers, tool arguments (such as calendar entries) and the model's reasoning are stored in your Langfuse project. Your voice recording and API keys are never sent. To stop sending traces, remove the keys from `.env`.
+
+The repo also contains the Langfuse agent skill in `.claude/skills/langfuse/` (from github.com/langfuse/skills), which agents use for instrumentation work.
 
 ## Troubleshooting
 

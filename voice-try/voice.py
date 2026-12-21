@@ -13,12 +13,24 @@ import os
 import subprocess
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 
 import numpy as np
 import sounddevice as sd
+from dotenv import load_dotenv
 from faster_whisper import WhisperModel
 from kokoro_onnx import Kokoro
+
+# Tracing: Langfuse reads LANGFUSE_PUBLIC_KEY, LANGFUSE_SECRET_KEY and LANGFUSE_BASE_URL from
+# the environment or a .env file (here or in a parent folder). Without keys it switches itself
+# off and the app works as before. Langfuse must be imported AFTER the .env file is loaded.
+load_dotenv()
+os.environ.setdefault("LANGFUSE_TRACING_ENVIRONMENT", "development")
+from langfuse import get_client, propagate_attributes  # noqa: E402
+
+
+langfuse = get_client()
 
 MODEL = "chain:voice"  # Google only; see `free-llm chain list`
 ROUTER_URL = "http://127.0.0.1:4000/v1/chat/completions"
@@ -160,42 +172,77 @@ def router_key() -> str:
 
 def chat(messages: list) -> dict:
     """One request to the router. Returns the model's reply message."""
-    body = {
-        "model": MODEL,
-        "messages": [{"role": "system", "content": SYSTEM_PROMPT}] + messages,
-        "tools": TOOL_SCHEMAS,
-    }
+    sent = [{"role": "system", "content": SYSTEM_PROMPT}] + messages
+    body = {"model": MODEL, "messages": sent, "tools": TOOL_SCHEMAS}
     request = urllib.request.Request(
         ROUTER_URL,
         data=json.dumps(body).encode(),
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {router_key()}"},
     )
-    with urllib.request.urlopen(request, timeout=60) as response:
-        return json.load(response)["choices"][0]["message"]
+    # One generation per model call, so each step of the tool loop shows its own tokens and output.
+    with langfuse.start_as_current_observation(
+        as_type="generation",
+        name="generate-response",
+        model=MODEL,  # replaced below by the model the router actually used
+        input=sent,
+        metadata={"tools_offered": ", ".join(TOOLS)},
+    ) as generation:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            reply = json.load(response)
+        message = reply["choices"][0]["message"]
+        usage = reply.get("usage") or {}
+        generation.update(
+            model=reply.get("model", MODEL),
+            output=message,  # includes reasoning_content when the model returns its thinking
+            usage_details={
+                "input": usage.get("prompt_tokens", 0),
+                "output": usage.get("completion_tokens", 0),
+            },
+        )
+        return message
+
+
+def readable(arguments: str):
+    """Tool arguments as an object for the trace, or the raw text if they aren't valid JSON."""
+    try:
+        return json.loads(arguments or "{}")
+    except ValueError:
+        return arguments
 
 
 def ask(history: list, question: str) -> str:
     """Send the question with the conversation so far, running any tools the model calls."""
     messages = history + [{"role": "user", "content": question}]
 
-    for _ in range(MAX_TOOL_ROUNDS):
-        message = chat(messages)
-        calls = message.get("tool_calls")
-        if not calls:
-            answer = (message.get("content") or "").strip()
-            if not answer:
-                return "Sorry, I didn't get an answer. Please ask again."
-            history[:] = messages + [{"role": "assistant", "content": answer}]
-            return answer
+    with langfuse.start_as_current_observation(
+        as_type="agent", name="answer-question", input=question
+    ) as agent:
+        for _ in range(MAX_TOOL_ROUNDS):
+            message = chat(messages)
+            calls = message.get("tool_calls")
+            if not calls:
+                answer = (message.get("content") or "").strip()
+                if not answer:
+                    agent.update(level="WARNING", status_message="empty answer")
+                    return "Sorry, I didn't get an answer. Please ask again."
+                history[:] = messages + [{"role": "assistant", "content": answer}]
+                agent.update(output=answer)
+                return answer
 
-        messages.append(message)
-        for call in calls:
-            name, arguments = call["function"]["name"], call["function"].get("arguments", "")
-            result = run_tool(name, arguments)
-            print(f"[tool] {name}({arguments}) -> {result}")
-            messages.append({"role": "tool", "tool_call_id": call["id"], "content": result})
+            messages.append(message)
+            for call in calls:
+                name, arguments = call["function"]["name"], call["function"].get("arguments", "")
+                # Tool calls are siblings of the generation that asked for them.
+                with langfuse.start_as_current_observation(
+                    as_type="tool", name=name, input=readable(arguments), metadata={"tool_call_id": call["id"]}
+                ) as tool:
+                    result = run_tool(name, arguments)
+                    tool.update(output=result, level="ERROR" if result.startswith("Error") else "DEFAULT")
+                print(f"[tool] {name}({arguments}) -> {result}")
+                messages.append({"role": "tool", "tool_call_id": call["id"], "content": result})
 
-    return "Sorry, I got stuck using my tools. Please ask again."
+        agent.update(level="ERROR", status_message="tool loop hit MAX_TOOL_ROUNDS")
+        return "Sorry, I got stuck using my tools. Please ask again."
 
 
 def load_voice() -> Kokoro | None:
@@ -220,29 +267,54 @@ def main() -> None:
     whisper = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
     kokoro = load_voice()
     history: list = []
+    session_id = f"voice-{uuid.uuid4().hex[:12]}"  # one conversation per program run
 
     while True:
         if input("\nPress Enter to ask a question, or type q to quit: ").strip().lower() == "q":
             break
 
-        question = transcribe(whisper, record())
-        if not question:
-            print("I didn't hear anything.")
-            continue
-        print(f"You: {question}")
+        audio = record()
 
-        print("Thinking...")
-        try:
-            answer = ask(history, question)
-        except urllib.error.HTTPError as error:
-            print(f"Router error {error.code}: {error.read().decode(errors='replace')[:300]}")
-            continue
-        except OSError:
-            print("Can't reach the router. Run `free-llm start --daemon`, then try again.")
-            continue
+        # One trace per turn, starting once recording is done (the wait for you isn't traced).
+        with langfuse.start_as_current_observation(as_type="span", name="voice-turn") as turn, \
+                propagate_attributes(
+                    session_id=session_id,
+                    trace_name="voice-turn",
+                    metadata={
+                        "stt_model": WHISPER_MODEL,
+                        "tts": "kokoro" if kokoro else "macos-say",
+                        "audio_seconds": f"{len(audio) / SAMPLE_RATE:.1f}",
+                    },
+                ):
+            with langfuse.start_as_current_observation(
+                as_type="span", name="transcribe-speech", input={"audio_seconds": len(audio) / SAMPLE_RATE}
+            ) as stt:
+                question = transcribe(whisper, audio)
+                stt.update(output=question)
+            if not question:
+                turn.update(level="WARNING", status_message="nothing heard")
+                print("I didn't hear anything.")
+                continue
+            print(f"You: {question}")
+            turn.update(input=question)  # the trace input is what you said, not raw audio
 
-        print(f"Model: {answer}")
-        speak(kokoro, answer)
+            print("Thinking...")
+            try:
+                answer = ask(history, question)
+            except urllib.error.HTTPError as error:
+                detail = error.read().decode(errors="replace")[:300]
+                turn.update(level="ERROR", status_message=f"router error {error.code}", output=detail)
+                print(f"Router error {error.code}: {detail}")
+                continue
+            except OSError as error:
+                turn.update(level="ERROR", status_message=f"router unreachable: {error}")
+                print("Can't reach the router. Run `free-llm start --daemon`, then try again.")
+                continue
+
+            print(f"Model: {answer}")
+            turn.update(output=answer)  # the trace output is what the model said
+            with langfuse.start_as_current_observation(as_type="span", name="speak-answer", input=answer):
+                speak(kokoro, answer)
 
 
 if __name__ == "__main__":
@@ -250,3 +322,5 @@ if __name__ == "__main__":
         main()
     except (KeyboardInterrupt, EOFError):
         print()
+    finally:
+        langfuse.shutdown()  # sends any traces still waiting in the buffer
