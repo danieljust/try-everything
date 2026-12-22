@@ -7,11 +7,14 @@ Text to speech: Kokoro, or the macOS `say` command if its files are missing.
 
 import ast
 import datetime
+import http.client
 import json
 import operator
 import os
+import socket
 import subprocess
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
@@ -40,7 +43,8 @@ SAMPLE_RATE = 16_000  # what Whisper expects
 KOKORO_MODEL = Path(__file__).parent / "models" / "kokoro-v1.0.onnx"
 KOKORO_VOICES = Path(__file__).parent / "models" / "voices-v1.0.bin"
 VOICE = "af_heart"
-CALENDAR = Path(__file__).parent / "calendar.md"
+DEFAULT_BOOKINGS_API_URL = "http://127.0.0.1:8000"  # override with BOOKINGS_API_URL
+BOOKINGS_TIMEOUT = 10  # seconds
 SYSTEM_PROMPT = (
     "Your answers are read aloud by a text-to-speech voice. Reply in a few short "
     "spoken sentences, in plain text with no markdown, lists, code or emoji. "
@@ -86,15 +90,82 @@ def calculate(expression: str) -> str:
         return f"Error: {error}"
 
 
-def add_calendar_event(day: str, time: str, title: str) -> str:
-    """Append one row to calendar.md."""
-    cells = [" ".join(str(value).replace("|", "/").split()) for value in (day, time, title)]
-    if not all(cells):
-        return "Error: day, time and title are all required"
-    with CALENDAR.open("a") as file:
-        file.write("| " + " | ".join(cells) + " |\n")
-    return f"Added: {cells[0]} {cells[1]} {cells[2]}"
+UNSURE = "the booking may or may not have been saved. Check with list_bookings before trying again."
 
+
+class BookingsError(ValueError):
+    """A booking call failed. run_tool turns the message into the tool's "Error: ..." result."""
+
+
+def rejection_reason(error: urllib.error.HTTPError) -> str:
+    try:
+        problems = json.load(error)["detail"]
+        return "; ".join(f"{problem['loc'][-1]}: {problem['msg']}" for problem in problems)
+    except (ValueError, KeyError, IndexError, TypeError, OSError, http.client.HTTPException):
+        return error.reason
+
+
+def booking_failure(message: str, writing: bool) -> BookingsError:
+    """When a booking may have reached the backend, say so, or the model will book it twice."""
+    return BookingsError(f"{message}; {UNSURE}" if writing else message)
+
+
+def bookings_api(path: str, body: dict | None = None):
+    """Call the bookings backend: POST when there is a body, GET otherwise."""
+    base = os.environ.get("BOOKINGS_API_URL") or DEFAULT_BOOKINGS_API_URL
+    base = base.rstrip("/")
+    writing = body is not None
+    try:
+        request = urllib.request.Request(
+            base + path,
+            data=json.dumps(body).encode() if writing else None,
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(request, timeout=BOOKINGS_TIMEOUT) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as error:
+        reason = rejection_reason(error)
+        if error.code < 500:  # refused, so nothing was saved
+            raise BookingsError(f"the bookings service rejected the request ({error.code}): {reason}") from error
+        raise booking_failure(f"the bookings service failed ({error.code}): {reason}", writing) from error
+    except (OSError, http.client.HTTPException) as error:  # not running, too slow, or hung up
+        never_sent = isinstance(getattr(error, "reason", None), (ConnectionRefusedError, socket.gaierror))
+        message = f"can't reach the bookings service at {base} ({error})"
+        raise booking_failure(message, writing and not never_sent) from error
+    except (json.JSONDecodeError, UnicodeDecodeError) as error:
+        raise booking_failure(f"the bookings service at {base} sent a reply that isn't JSON", writing) from error
+    except ValueError as error:  # a badly written address, so nothing was sent
+        raise BookingsError(f"bad address for the bookings service: {base} ({error})") from error
+
+
+def add_calendar_event(date: str, time: str, title: str) -> str:
+    """Book through the backend, which validates the values."""
+    saved = bookings_api("/bookings", {"date": date, "time": time, "title": title})
+    try:
+        return f"Booked: {saved['date']} {saved['time']} {saved['title']} (id {saved['id']})"
+    except (KeyError, TypeError) as error:
+        raise booking_failure("the bookings service sent an unexpected reply", writing=True) from error
+
+
+def list_bookings(date: str) -> str:
+    """Read one day's bookings from the backend, which returns them in time order."""
+    bookings = bookings_api("/bookings?" + urllib.parse.urlencode({"date": date}))
+    try:
+        if not isinstance(bookings, list):  # or an odd reply would read as an empty day
+            raise TypeError("not a list")
+        entries = [f"{booking['time']} {booking['title']}" for booking in bookings]
+    except (KeyError, TypeError) as error:
+        raise BookingsError("the bookings service sent an unexpected reply") from error
+    if not entries:
+        return f"No bookings on {date}."
+    return f"Bookings on {date}: " + "; ".join(entries)
+
+
+CONCRETE_DATE = (
+    "Call get_current_time first if the day is relative, such as 'Thursday' or 'tomorrow', "
+    "and pass a concrete date."
+)
+DATE_PARAMETER = {"type": "string", "description": "YYYY-MM-DD, e.g. '2026-12-24'."}
 
 # Each tool: the function the model can call, and the schema the model is shown.
 TOOLS = {
@@ -111,18 +182,23 @@ TOOLS = {
         },
     }),
     "add_calendar_event": (add_calendar_event, {
-        "description": (
-            "Book an event in the user's calendar file. Call get_current_time first if the day "
-            "is relative or ambiguous, so the right date is used."
-        ),
+        "description": f"Book an event. {CONCRETE_DATE}",
         "parameters": {
             "type": "object",
             "properties": {
-                "day": {"type": "string", "description": "Weekday and date, e.g. 'Thursday 24 December 2026'."},
-                "time": {"type": "string", "description": "24-hour time, e.g. '12:00'."},
+                "date": DATE_PARAMETER,
+                "time": {"type": "string", "description": "24-hour HH:MM, e.g. '12:00'."},
                 "title": {"type": "string", "description": "Short title, e.g. 'Lunch with Stefan'."},
             },
-            "required": ["day", "time", "title"],
+            "required": ["date", "time", "title"],
+        },
+    }),
+    "list_bookings": (list_bookings, {
+        "description": f"List what is booked on one day. {CONCRETE_DATE}",
+        "parameters": {
+            "type": "object",
+            "properties": {"date": DATE_PARAMETER},
+            "required": ["date"],
         },
     }),
 }
