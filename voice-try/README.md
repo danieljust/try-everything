@@ -95,7 +95,35 @@ macOS asks once to let the terminal use the microphone.
 
 ## Tools the model can call
 
-The model can call three functions, defined in `voice.py` in the `TOOLS` table: `get_current_time`, `calculate` (arithmetic only, evaluated safely) and `add_calendar_event`, which appends a row (day, time, title) to `calendar.md`, for example after "book 12pm Thursday for lunch with Stefan". Each call is printed as `[tool] name(args) -> result`. To add one, write a function and add an entry to `TOOLS` with a description and a parameter schema. Tool calling needs a model that supports it. In our runs, Gemini through this router did not get past the first tool step, so add Groq as a second choice (see step 4 above) if you use the tools.
+The model can call four functions, defined in `voice.py` in the `TOOLS` table. Each call is printed as `[tool] name(args) -> result`. To add one, write a function and add an entry to `TOOLS` with a description and a parameter schema. Tool calling needs a model that supports it. In our runs, Gemini through this router did not get past the first tool step, so add Groq as a second choice (see step 4 above) if you use the tools.
+
+| Tool | What it does |
+|---|---|
+| `get_current_time` | Current date and time. The model uses it to turn "Friday" into a real date. |
+| `calculate` | Arithmetic only, evaluated safely. |
+| `add_calendar_event` | Books through the bookings backend: `date`, `time`, `title`. "Book 3pm next Friday for a dentist visit." |
+| `list_bookings` | Reads one day's bookings from the backend: `date`. "What's on Friday?" |
+
+### Booking needs the backend running
+
+Bookings are stored by the server in [`../bookings-api`](../bookings-api/README.md), not by this app. Start it in a second terminal, from that folder:
+
+```bash
+.venv/bin/uvicorn main:create_app --factory --host 127.0.0.1 --port 8000
+```
+
+`BOOKINGS_API_URL` in `.env` points somewhere else if needed (default `http://127.0.0.1:8000`). If the backend is down or rejects a booking, the model is told why and says so; everything else keeps working.
+
+`calendar.md` is the old file-based calendar, kept as an example. Nothing writes to it now.
+
+### Tests
+
+```bash
+.venv/bin/pip install -r requirements-dev.txt
+.venv/bin/pytest
+```
+
+They cover the booking tools against a stand-in server, so they need no microphone, model or router.
 
 ## Tracing with Langfuse (optional)
 
@@ -119,7 +147,7 @@ voice-turn                  one trace per spoken question; input = what you said
 
 All turns of one run share a session (`voice-<id>`), and the model's earlier messages are repeated in each generation's input so the session reads as a conversation. Environment defaults to `development`; set `LANGFUSE_TRACING_ENVIRONMENT` to change it.
 
-**Privacy:** with tracing on, your transcribed questions, the answers, tool arguments (such as calendar entries) and the model's reasoning are stored in your Langfuse project. Your voice recording and API keys are never sent. To stop sending traces, remove the keys from `.env`.
+**Privacy:** with tracing on, your transcribed questions, the answers, tool arguments and results (such as your bookings) and the model's reasoning are stored in your Langfuse project. Your voice recording and API keys are never sent. To stop sending traces, remove the keys from `.env`.
 
 The repo also contains the Langfuse agent skill in `.claude/skills/langfuse/` (from github.com/langfuse/skills), which agents use for instrumentation work.
 
