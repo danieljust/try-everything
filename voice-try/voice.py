@@ -1,7 +1,7 @@
 """Ask a model a question with your voice and hear the answer.
 
 Speech to text: faster-whisper, running on this machine.
-Model: Gemini, through the Free-LLM router running on this machine.
+Model: Gemini, through the FreeLLMAPI router running on this machine.
 Text to speech: Kokoro, or the macOS `say` command if its files are missing.
 """
 
@@ -35,9 +35,8 @@ from langfuse import get_client, propagate_attributes  # noqa: E402
 
 langfuse = get_client()
 
-MODEL = "chain:voice"  # Google only; see `free-llm chain list`
-ROUTER_URL = "http://127.0.0.1:4000/v1/chat/completions"
-ROUTER_CONFIG = Path.home() / ".free-llm" / "config.json"
+MODEL = "auto:voice"  # the router's "voice" chain, which you set up (see README.md)
+ROUTER_URL = "http://127.0.0.1:3001/v1/chat/completions"
 WHISPER_MODEL = "base.en"  # use "base" for languages other than English
 SAMPLE_RATE = 16_000  # what Whisper expects
 KOKORO_MODEL = Path(__file__).parent / "models" / "kokoro-v1.0.onnx"
@@ -236,14 +235,8 @@ def transcribe(whisper: WhisperModel, audio: np.ndarray) -> str:
 
 
 def router_key() -> str:
-    """The router's own password for local apps, not your Google key."""
-    key = os.environ.get("FREE_LLM_API_KEY")
-    if key:
-        return key
-    try:
-        return json.loads(ROUTER_CONFIG.read_text())["api_key"]
-    except (OSError, ValueError, KeyError):
-        return ""
+    """The router's unified key for local apps, not your Google key."""
+    return os.environ.get("FREELLMAPI_API_KEY", "")
 
 
 def chat(messages: list) -> dict:
@@ -384,7 +377,7 @@ def main() -> None:
                 continue
             except OSError as error:
                 turn.update(level="ERROR", status_message=f"router unreachable: {error}")
-                print("Can't reach the router. Run `free-llm start --daemon`, then try again.")
+                print("Can't reach the router. Start FreeLLMAPI (see README.md), then try again.")
                 continue
 
             print(f"Model: {answer}")
