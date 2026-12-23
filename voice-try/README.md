@@ -95,7 +95,7 @@ macOS asks once to let the terminal use the microphone.
 
 ## Tools the model can call
 
-The model can call four functions, defined in `voice.py` in the `TOOLS` table. Each call is printed as `[tool] name(args) -> result`. To add one, write a function and add an entry to `TOOLS` with a description and a parameter schema. Tool calling needs a model that supports it.
+The model can call four functions, defined in `voice.py` in the `TOOLS` table. Each call is printed as `[tool] name(args) -> result`. To add one, write a function and add an entry to `TOOLS` with a description and a parameter schema. Tool calling needs a model that supports it. In our runs, Gemini through this router did not get past the first tool step, so add Groq as a second choice (see step 4 above) if you use the tools.
 
 | Tool | What it does |
 |---|---|
