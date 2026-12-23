@@ -3,7 +3,7 @@
 Ask a question out loud and hear the answer. Run `voice.py`, press Enter, speak, press Enter again.
 
 ```
-your voice -> Whisper (local) -> text -> Free-LLM router -> Gemini -> text -> Kokoro (local) -> speech
+your voice -> Whisper (local) -> text -> FreeLLMAPI router -> Gemini -> text -> Kokoro (local) -> speech
 ```
 
 Your voice never leaves your machine. The text of your question and the answer go to the model provider, and, if you turn on tracing (below), to Langfuse as well.
@@ -49,41 +49,42 @@ curl -L -o models/voices-v1.0.bin  https://github.com/thewh1teagle/kokoro-onnx/r
 A smaller `kokoro-v1.0.int8.onnx` (92 MB) exists on the same release page. Change `KOKORO_MODEL`
 in `voice.py` to use it. Pick a voice with `VOICE` (Kokoro has built-in voices only; it cannot copy yours).
 
-### 4. The language model, through the Free-LLM router
+### 4. The language model, through the FreeLLMAPI router
 
-`voice.py` sends the question to a local router at `http://127.0.0.1:4000`, which forwards it to Gemini.
-You need Node.js 18.17 or newer, the router, and a Google AI Studio key.
+`voice.py` sends the question to a local router at `http://127.0.0.1:3001`, which forwards it to Gemini.
+You need Node.js 20.18 or newer with npm, the router, and a Google AI Studio key.
 
-Install the router from <https://github.com/nejib1/Free-LLM> (read it first, it will hold your keys):
-
-```bash
-npm install -g github:nejib1/Free-LLM
-```
-
-Set it up with the router stopped. `FREE_LLM_NO_ENV_IMPORT=1` stops the router copying keys from
-shell variables such as `GEMINI_API_KEY`, which can bring back a wrong or old key.
+Install [FreeLLMAPI](https://github.com/tashfeenahmed/freellmapi) as a local Node.js server, without
+Docker, in a folder outside this repo (read it first, it will hold your keys):
 
 ```bash
-export FREE_LLM_NO_ENV_IMPORT=1
-free-llm stop
-read -s "K?Paste Google key: " && free-llm keys add google-ai-studio "$K"; unset K
-free-llm chain add voice google-ai-studio/gemini-3.5-flash-lite --no-fallback
-free-llm keys        # check the Google key looks like AQ.A... or AIza..., not sk-...
-free-llm start --daemon
+git clone https://github.com/tashfeenahmed/freellmapi.git
+cd freellmapi
+npm install
+(umask 077; node -e 'console.log("ENCRYPTION_KEY="+require("crypto").randomBytes(32).toString("hex")+"\nPORT=3001\nHOST=127.0.0.1\nNODE_ENV=production")' > .env)
+npm run build
 ```
 
-Get the key at <https://aistudio.google.com/apikey>. Never paste keys into a chat or commit them.
-
-`MODEL = "chain:voice"` in `voice.py` limits the script to the models in that list, so questions never
-fall back to other providers by surprise. To add Groq as a second choice, add a Groq key the same way
-and run:
+`HOST=127.0.0.1` keeps the router reachable from this machine only. Then start it, and leave it running:
 
 ```bash
-free-llm chain add voice google-ai-studio/gemini-3.5-flash-lite groq-cloud/openai/gpt-oss-20b --no-fallback
+node server/dist/index.js
 ```
 
-The script reads the router's own local password from `~/.free-llm/config.json` by itself.
-Set `FREE_LLM_API_KEY` only to override it.
+Set it up once at <http://localhost:3001>:
+
+1. Create the dashboard account.
+2. On the **Keys** page, add your Google AI Studio key (from <https://aistudio.google.com/apikey>).
+3. On the chat models page, expand **Fallback chains**, create a chain named `voice` with **Start empty**
+   ticked, and click **Activate**. Set its **Routing strategy** to **Manual order**, then switch on only the
+   Gemini model you want.
+4. Copy the unified API key from the **Keys** page into `voice-try/.env` as `FREELLMAPI_API_KEY`.
+
+Never paste keys into a chat or commit them.
+
+`MODEL = "auto:voice"` in `voice.py` routes through that chain only. Disable every other model in it:
+a new install also enables providers that need no key, and your questions would go to any you leave on.
+To add Groq as a second choice, add a Groq key and enable `openai/gpt-oss-20b` below Gemini in the chain.
 
 ## Run
 
@@ -95,7 +96,7 @@ macOS asks once to let the terminal use the microphone.
 
 ## Tools the model can call
 
-The model can call four functions, defined in `voice.py` in the `TOOLS` table. Each call is printed as `[tool] name(args) -> result`. To add one, write a function and add an entry to `TOOLS` with a description and a parameter schema. Tool calling needs a model that supports it. In our runs, Gemini through this router did not get past the first tool step, so add Groq as a second choice (see step 4 above) if you use the tools.
+The model can call four functions, defined in `voice.py` in the `TOOLS` table. Each call is printed as `[tool] name(args) -> result`. To add one, write a function and add an entry to `TOOLS` with a description and a parameter schema. Tool calling needs a model that supports it. Gemini needs the `thought_signature` of each tool call sent back with its result; the router supplies it and `voice.py` returns it unchanged.
 
 | Tool | What it does |
 |---|---|
@@ -155,7 +156,8 @@ The repo also contains the Langfuse agent skill in `.claude/skills/langfuse/` (f
 
 | Message | Cause |
 |---|---|
-| `Can't reach the router` | Run `free-llm start --daemon`. |
-| `Router error 503 ... bad_request 400` | Google rejected the key. Run `free-llm keys`; it must not show `sk-...`. |
-| `... cooling down` | The router pauses a model after failures. Restart it, or wait a few minutes. |
+| `Can't reach the router` | Start FreeLLMAPI: `node server/dist/index.js` in its folder. |
+| `Router error 401` | Set `FREELLMAPI_API_KEY` in `.env` to the unified key from the router's Keys page. |
+| `Router error 400 ... Profile 'voice'` | Create the `voice` chain and enable a model in it. |
+| `Router error 429` or `503` | The model is rate limited or failing. Check the router's Keys and Analytics pages, or wait a few minutes. |
 | `Kokoro files not found` | Step 3 not done. The macOS voice is used instead. |

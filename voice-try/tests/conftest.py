@@ -1,4 +1,4 @@
-"""Tests for the voice app's booking tools, against a stand-in for the bookings backend."""
+"""Stand-in HTTP server for the voice app's tests: the bookings backend or the model router."""
 
 import json
 import os
@@ -18,6 +18,8 @@ class StandIn(ThreadingHTTPServer):
     def __init__(self):
         super().__init__(("127.0.0.1", 0), Handler)
         self.requests: list = []
+        self.authorizations: list = []
+        self.queued: list = []  # replies to send first, one per request
         self.status, self.reply, self.delay = 200, [], 0.0
         self.cut_short = False  # announce a longer reply than is sent, then hang up
 
@@ -36,8 +38,10 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or 0)
         body = json.loads(self.rfile.read(length)) if length else None
         self.server.requests.append((self.command, self.path, body))
+        self.server.authorizations.append(self.headers.get("Authorization"))
         time.sleep(self.server.delay)
-        payload = json.dumps(self.server.reply).encode()
+        reply = self.server.queued.pop(0) if self.server.queued else self.server.reply
+        payload = json.dumps(reply).encode()
         self.send_response(self.server.status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(payload) + (50 if self.server.cut_short else 0)))

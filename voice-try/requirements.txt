@@ -1,5 +1,5 @@
 # Python packages only. Also needed, see README.md: Kokoro model files in models/
-# and the Free-LLM router (Node.js) with a Google AI Studio key. Optional: Langfuse keys in .env.
+# and the FreeLLMAPI router (Node.js) with a Google AI Studio key, its key in .env. Optional: Langfuse keys.
 faster-whisper
 numpy
 sounddevice
