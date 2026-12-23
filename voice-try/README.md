@@ -95,7 +95,7 @@ macOS asks once to let the terminal use the microphone.
 
 ## Tools the model can call
 
-The model can call three functions, defined in `voice.py` in the `TOOLS` table: `get_current_time`, `calculate` (arithmetic only, evaluated safely) and `add_calendar_event`, which appends a row (day, time, title) to `calendar.md`, for example after "book 12pm Thursday for lunch with Stefan". Each call is printed as `[tool] name(args) -> result`. To add one, write a function and add an entry to `TOOLS` with a description and a parameter schema. Tool calling needs a model that supports it; the Gemini route does.
+The model can call three functions, defined in `voice.py` in the `TOOLS` table: `get_current_time`, `calculate` (arithmetic only, evaluated safely) and `add_calendar_event`, which appends a row (day, time, title) to `calendar.md`, for example after "book 12pm Thursday for lunch with Stefan". Each call is printed as `[tool] name(args) -> result`. To add one, write a function and add an entry to `TOOLS` with a description and a parameter schema. Tool calling needs a model that supports it. In our runs, Gemini through this router did not get past the first tool step, so add Groq as a second choice (see step 4 above) if you use the tools.
 
 ## Tracing with Langfuse (optional)
 
