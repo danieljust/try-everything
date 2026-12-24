@@ -30,17 +30,20 @@
         <button type="button" id="previous-week">Previous week</button>
         <button type="button" id="this-week">This week</button>
         <button type="button" id="next-week">Next week</button>
+        <button type="button" id="toggle-new" aria-expanded="false" aria-controls="new-section">New booking</button>
       </div>
       <p id="week-range"></p>
       <label class="only-mine"><input type="checkbox" id="only-mine"> Only mine</label>
     </section>
 
-    <section id="notices">
-      <h2>Notices <span id="notices-count">0 unread</span></h2>
-      <ul id="notice-list"></ul>
-    </section>
+    <div id="days"></div>
 
-    <section id="new-section">
+    <details id="notices">
+      <summary>Notices <span id="notices-count">0 unread</span></summary>
+      <ul id="notice-list"></ul>
+    </details>
+
+    <section id="new-section" hidden>
       <form id="new-booking">
         <h2>New booking</h2>
         <label>Date <input type="date" name="date" required></label>
@@ -60,8 +63,6 @@
         <p class="form-message" role="status"></p>
       </form>
     </section>
-
-    <div id="days"></div>
   </div>
 
   <script src="/week.js"></script>

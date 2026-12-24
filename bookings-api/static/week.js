@@ -10,15 +10,20 @@ const WHOLE_DAY_TIME = "00:00";
 const WHOLE_DAY_MINUTES = 1440;
 const DEFAULT_MINUTES = 30;
 const SESSION_ENDED = "Your session has ended. Sign in again.";
+const NETWORK_DOWN = "Cannot reach the server. Check the connection and try again.";
 
 const state = {
   me: null,
   weekStart: null,
+  followThisWeek: true,  // showing this week: moves on with the calendar
   onlyMine: false,
   members: [],
   things: [],
   days: [],
-  ticket: 0,  // a newer week load makes older replies stale
+  drafts: new Map(),  // booking id -> what was typed in its open edit form, kept across reloads
+  newChoicesReady: false,
+  ticket: 0,   // a newer week load makes older replies stale
+  session: 0,  // a sign-in or sign-out makes every load still in flight stale
 };
 
 const $ = (id) => document.getElementById(id);
@@ -72,6 +77,7 @@ function say(message) {
 
 // The reason a refused request gives, in words for the person. A clash names who or what is busy, and where.
 async function reasonFrom(reply) {
+  if (reply.status === 0) return NETWORK_DOWN;
   const body = await reply.json().catch(() => ({}));
   if (reply.status === 409 && body.clashing_booking) {
     const other = body.clashing_booking;
@@ -85,17 +91,46 @@ async function reasonFrom(reply) {
   return `Something went wrong (${reply.status}).`;
 }
 
+// One request. A network failure comes back as a reply with status 0, so every caller can show it.
 async function call(method, path, body) {
   const options = { method, credentials: "same-origin", headers: {} };
   if (body !== undefined) {
     options.headers["Content-Type"] = "application/json";
     options.body = JSON.stringify(body);
   }
-  return fetch(path, options);
+  try {
+    const reply = await fetch(path, options);
+    return { ok: reply.ok, status: reply.status, json: () => reply.json() };
+  } catch (error) {
+    return { ok: false, status: 0, json: async () => ({}) };
+  }
+}
+
+// Runs an action with its button switched off until it finishes, so nothing is sent twice.
+async function guard(control, action) {
+  control.disabled = true;
+  try {
+    return await action();
+  } finally {
+    control.disabled = false;
+  }
 }
 
 function showSignIn(message) {
+  state.session += 1;
   state.me = null;
+  state.days = [];
+  state.drafts.clear();
+  state.newChoicesReady = false;
+  $("days").replaceChildren();
+  $("notice-list").replaceChildren();
+  $("notices-count").textContent = "0 unread";
+  $("week-range").textContent = "";
+  $("new-booking").reset();
+  $("new-booking").querySelector('[data-kind="members"]').replaceChildren();
+  $("new-booking").querySelector('[data-kind="things"]').replaceChildren();
+  $("new-section").hidden = true;
+  $("toggle-new").setAttribute("aria-expanded", "false");
   $("sign-in").hidden = false;
   $("app").hidden = true;
   $("who-line").hidden = true;
@@ -103,13 +138,51 @@ function showSignIn(message) {
 }
 
 function enterApp(name) {
+  state.session += 1;
   state.me = name;
+  state.followThisWeek = true;
   $("who").textContent = name;
   $("who-line").hidden = false;
   $("sign-in").hidden = true;
   $("app").hidden = false;
   say("");
   loadWeek();
+}
+
+// Checks who the browser is signed in as, before acting and when the page comes back into view.
+// Returns "ok" when the page may act as it is, and "stop" when it has already reacted (signed out, failed or
+// switched to another Member, which reloads the week).
+async function checkSession() {
+  const session = state.session;
+  const reply = await call("GET", "/me");
+  if (session !== state.session) return "stop";
+  if (reply.status === 401) {
+    showSignIn(SESSION_ENDED);
+    return "stop";
+  }
+  if (!reply.ok) {
+    say(await reasonFrom(reply));
+    return "stop";
+  }
+  const me = await reply.json();
+  if (me.member !== state.me) {
+    state.session += 1;
+    state.me = me.member;
+    state.drafts.clear();
+    state.newChoicesReady = false;
+    $("who").textContent = me.member;
+    say(`You are now signed in as ${me.member}.`);
+    loadWeek();
+    return "stop";
+  }
+  return "ok";
+}
+
+async function refreshWhenBackInView() {
+  if (!state.me) return;
+  if ((await checkSession()) !== "ok") return;
+  if (state.followThisWeek) state.weekStart = mondayOf(new Date());
+  await loadWeek();
 }
 
 // Checkboxes for members or things. A name that is not in `known` (a removed one, still in a Booking) is shown
@@ -140,48 +213,114 @@ function sameNames(a, b) {
   return a.length === b.length && [...a].sort().join("\n") === [...b].sort().join("\n");
 }
 
-function renderNewBookingChoices() {
+// The new booking's member and thing ticks: kept as they are when the week reloads, and back to the defaults
+// only after a booking is made or the browser signs out.
+function renderNewBookingChoices(fresh = false) {
   const form = $("new-booking");
-  const me = state.me ? new Set([state.me]) : new Set();
-  renderChoices(form.querySelector('[data-kind="members"]'), state.members, me, new Set(state.members));
-  renderChoices(form.querySelector('[data-kind="things"]'), state.things, new Set(), new Set(state.things));
+  const members = form.querySelector('[data-kind="members"]');
+  const things = form.querySelector('[data-kind="things"]');
+  const keepMembers = !fresh && state.newChoicesReady ? new Set(checkedNames(members)) : null;
+  const keepThings = !fresh && state.newChoicesReady ? new Set(checkedNames(things)) : null;
+  renderChoices(members, state.members, keepMembers || new Set(state.me ? [state.me] : []),
+    new Set(state.members));
+  renderChoices(things, state.things, keepThings || new Set(), new Set(state.things));
+  state.newChoicesReady = true;
 }
 
+// The duration as typed. An empty box means the default of 30 minutes.
+function durationOf(form) {
+  const raw = form.elements.duration.value.trim();
+  return raw === "" ? DEFAULT_MINUTES : Number(raw);
+}
+
+// Whole day on: 00:00 for 1440 minutes, and the time and duration before are remembered. Whole day off: they come
+// back as they were.
 function setWholeDay(form, wholeDay) {
   const time = form.elements.time;
   const duration = form.elements.duration;
-  time.disabled = wholeDay;
-  duration.disabled = wholeDay;
   if (wholeDay) {
+    if (!form.saved) form.saved = { time: time.value, duration: duration.value };
     time.value = WHOLE_DAY_TIME;
     duration.value = String(WHOLE_DAY_MINUTES);
+  } else if (form.saved) {
+    time.value = form.saved.time;
+    duration.value = form.saved.duration;
+    form.saved = null;
   } else if (duration.value === String(WHOLE_DAY_MINUTES)) {
     duration.value = String(DEFAULT_MINUTES);
   }
+  time.disabled = wholeDay;
+  duration.disabled = wholeDay;
 }
 
+// Only the look of the whole-day switch: the fields are fixed while it is on, and their values are not touched.
+function fixWholeDayFields(form, wholeDay) {
+  form.elements.time.disabled = wholeDay;
+  form.elements.duration.disabled = wholeDay;
+}
+
+// The open edit forms, as typed, so that a reload, a week change or Only mine does not lose them.
+function captureDrafts() {
+  for (const form of document.querySelectorAll("#days form.edit-form")) {
+    if (form.hidden) continue;
+    const id = Number(form.closest("li.booking").dataset.id);
+    state.drafts.set(id, {
+      date: form.elements.date.value,
+      time: form.elements.time.value,
+      duration: form.elements.duration.value,
+      title: form.elements.title.value,
+      whole: form.elements.whole_day.checked,
+      members: checkedNames(form.querySelector('[data-kind="members"]')),
+      things: checkedNames(form.querySelector('[data-kind="things"]')),
+    });
+  }
+}
+
+// Loads the week the state holds. Returns "ok", "failed" (the old week stays, with a message) or "stop".
 async function loadWeek() {
   const ticket = ++state.ticket;
-  const days = [0, 1, 2, 3, 4, 5, 6].map((offset) => addDays(state.weekStart, offset));
-  $("week-range").textContent = `${longDate(days[0])} to ${longDate(days[6])}`;
+  const session = state.session;
+  captureDrafts();
+  const start = state.weekStart;
+  const days = [0, 1, 2, 3, 4, 5, 6].map((offset) => addDays(start, offset));
 
   const [bookingReplies, memberReply, thingReply] = await Promise.all([
     Promise.all(days.map((day) => call("GET", `/bookings?date=${dayKey(day)}`))),
     call("GET", "/members"),
     call("GET", "/things"),
   ]);
-  if (ticket !== state.ticket) return;
-  if ([...bookingReplies, memberReply, thingReply].some((reply) => reply.status === 401)) {
+  if (ticket !== state.ticket || session !== state.session) return "stop";
+  const replies = [...bookingReplies, memberReply, thingReply];
+  if (replies.some((reply) => reply.status === 401)) {
     showSignIn(SESSION_ENDED);
-    return;
+    return "stop";
+  }
+  const failed = replies.find((reply) => !reply.ok);
+  if (failed) {
+    say(await reasonFrom(failed));
+    return "failed";
   }
   state.members = await memberReply.json();
   state.things = await thingReply.json();
   const lists = await Promise.all(bookingReplies.map((reply) => reply.json()));
   state.days = days.map((day, index) => ({ date: day, bookings: lists[index] }));
+  $("week-range").textContent = `${longDate(days[0])} to ${longDate(days[6])}`;
   renderWeek();
   renderNewBookingChoices();
-  await loadNotices();
+  await loadNotices(session);
+  return "ok";
+}
+
+// Moves to another week. If that week fails to load, the old week stays and the state goes back to it.
+async function goToWeek(start, following) {
+  const previous = state.weekStart;
+  const previousFollowing = state.followThisWeek;
+  state.weekStart = start;
+  state.followThisWeek = following;
+  if ((await loadWeek()) === "failed") {
+    state.weekStart = previous;
+    state.followThisWeek = previousFollowing;
+  }
 }
 
 function renderWeek() {
@@ -224,18 +363,15 @@ function bookingItem(booking) {
   const amMaker = booking.made_by === state.me;
 
   if (amMember || amMaker) {
-    actions.append(
-      button("Edit", () => {
-        editForm.reset();  // back to the booking's own values
-        setEditWholeDay(editForm, booking);
-        editForm.querySelector(".form-message").textContent = "";
-        editForm.hidden = false;
-      }),
-      button("Cancel booking", () => cancelBooking(booking, itemMessage)),
-    );
+    const edit = button("Edit", () => {
+      editForm.hidden = false;
+    });
+    const cancel = button("Cancel booking", () => cancelBooking(booking, itemMessage, cancel));
+    actions.append(edit, cancel);
   }
   if (amMember) {
-    actions.append(button("Drop out", () => dropOutOf(booking, itemMessage)));
+    const dropOut = button("Drop out", () => dropOutOf(booking, itemMessage, dropOut));
+    actions.append(dropOut);
   }
   item.append(actions, itemMessage, editForm);
   return item;
@@ -263,10 +399,12 @@ function inputFor(name, type, value, required) {
   return input;
 }
 
-// The edit form of one booking. Its fields start with the booking's own values, so reset() brings them back.
+// The edit form of one booking. Its fields start with the booking's own values (so reset() brings them back),
+// or with what was typed last time if the form was open when the page reloaded.
 function editFormFor(booking) {
+  const draft = state.drafts.get(booking.id);
   const form = el("form", "edit-form");
-  form.hidden = true;
+  form.hidden = !draft;
   const whole = document.createElement("input");
   whole.type = "checkbox";
   whole.name = "whole_day";
@@ -286,45 +424,59 @@ function editFormFor(booking) {
   things.append(el("legend", null, "Things"), el("div", "choices"));
   things.querySelector(".choices").dataset.kind = "things";
   form.append(members, things);
+
+  const memberChecks = new Set(booking.members);
+  const thingChecks = new Set(booking.things);
+  if (draft) {
+    form.elements.date.value = draft.date;
+    form.elements.time.value = draft.time;
+    form.elements.duration.value = draft.duration;
+    form.elements.title.value = draft.title;
+    whole.checked = draft.whole;
+    memberChecks.clear();
+    thingChecks.clear();
+    draft.members.forEach((name) => memberChecks.add(name));
+    draft.things.forEach((name) => thingChecks.add(name));
+  }
   renderChoices(members.querySelector(".choices"), [...new Set([...state.members, ...booking.members])],
-    new Set(booking.members), new Set(state.members));
+    memberChecks, new Set(state.members));
   renderChoices(things.querySelector(".choices"), [...new Set([...state.things, ...booking.things])],
-    new Set(booking.things), new Set(state.things));
+    thingChecks, new Set(state.things));
+  fixWholeDayFields(form, whole.checked);
 
   const message = el("p", "form-message");
   message.setAttribute("role", "status");
-  form.append(
-    button("Cancel edit", () => {
-      form.hidden = true;
-    }),
-    message,
-  );
   const save = el("button", null, "Save changes");
   save.type = "submit";
-  form.insertBefore(save, form.querySelector(".form-message"));
+  const close = button("Cancel edit", () => {
+    state.drafts.delete(booking.id);
+    form.reset();
+    form.saved = null;
+    fixWholeDayFields(form, form.elements.whole_day.checked);
+    form.hidden = true;
+  });
+  form.append(save, close, message);
 
   whole.addEventListener("change", () => setWholeDay(form, whole.checked));
+  form.addEventListener("change", () => {
+    delete form.dataset.warned;  // a change of ticks or fields means the warning is asked again
+  });
   form.addEventListener("submit", (event) => {
     event.preventDefault();
-    saveEdit(booking, form);
+    guard(save, () => saveEdit(booking, form));
   });
   return form;
 }
 
-function setEditWholeDay(form, booking) {
-  const wholeDay = isWholeDay(booking);
-  form.elements.whole_day.checked = wholeDay;
-  form.elements.time.disabled = wholeDay;
-  form.elements.duration.disabled = wholeDay;
-}
-
-// Only changed fields are sent. A removed Member or Thing that is still in a Booking is never sent with an
-// edit of its other fields, so it cannot make them fail.
+// Only changed fields are sent. A removed Member or Thing that is still in a Booking is left out of a change
+// to its members or things, which takes it off the Booking: the page says so before the second save.
 async function saveEdit(booking, form) {
   const message = form.querySelector(".form-message");
+  message.textContent = "";
+  if ((await checkSession()) !== "ok") return;
   const wholeDay = form.elements.whole_day.checked;
   const time = wholeDay ? WHOLE_DAY_TIME : form.elements.time.value;
-  const duration = wholeDay ? WHOLE_DAY_MINUTES : Number(form.elements.duration.value);
+  const duration = wholeDay ? WHOLE_DAY_MINUTES : durationOf(form);
   const changes = {};
   if (form.elements.date.value !== booking.date) changes.date = form.elements.date.value;
   if (time !== booking.time) changes.time = time;
@@ -344,6 +496,16 @@ async function saveEdit(booking, form) {
     message.textContent = "Nothing has changed.";
     return;
   }
+  const removedMembers = changes.members ? booking.members.filter((name) => !state.members.includes(name)) : [];
+  const removedThings = changes.things ? booking.things.filter((name) => !state.things.includes(name)) : [];
+  const dropped = [...removedMembers, ...removedThings];
+  if (dropped.length > 0 && form.dataset.warned !== "yes") {
+    form.dataset.warned = "yes";
+    message.textContent = `${dropped.join(", ")} ${dropped.length === 1 ? "was" : "were"} removed from the family. ` +
+      "Saving will take them off this booking. Save changes again to confirm.";
+    return;
+  }
+
   const reply = await call("PATCH", `/bookings/${booking.id}`, changes);
   if (reply.status === 401) {
     showSignIn(SESSION_ENDED);
@@ -353,40 +515,55 @@ async function saveEdit(booking, form) {
     message.textContent = await reasonFrom(reply);
     return;
   }
+  state.drafts.delete(booking.id);
+  form.hidden = true;
   await loadWeek();
 }
 
-async function cancelBooking(booking, message) {
-  if (!window.confirm(`Cancel '${booking.title}' on ${booking.date} at ${booking.time} for everyone?`)) return;
-  const reply = await call("DELETE", `/bookings/${booking.id}`);
-  if (reply.status === 401) {
-    showSignIn(SESSION_ENDED);
-    return;
-  }
-  if (!reply.ok) {
-    message.textContent = await reasonFrom(reply);
-    return;
-  }
-  await loadWeek();
+async function cancelBooking(booking, message, control) {
+  await guard(control, async () => {
+    if ((await checkSession()) !== "ok") return;
+    if (!window.confirm(`Cancel '${booking.title}' on ${booking.date} at ${booking.time} for everyone?`)) return;
+    const reply = await call("DELETE", `/bookings/${booking.id}`);
+    if (reply.status === 401) {
+      showSignIn(SESSION_ENDED);
+      return;
+    }
+    if (!reply.ok) {
+      message.textContent = await reasonFrom(reply);
+      return;
+    }
+    state.drafts.delete(booking.id);
+    await loadWeek();
+  });
 }
 
-async function dropOutOf(booking, message) {
-  const reply = await call("POST", `/bookings/${booking.id}/drop-out`);
-  if (reply.status === 401) {
-    showSignIn(SESSION_ENDED);
-    return;
-  }
-  if (!reply.ok) {
-    message.textContent = await reasonFrom(reply);
-    return;
-  }
-  await loadWeek();
+async function dropOutOf(booking, message, control) {
+  await guard(control, async () => {
+    if ((await checkSession()) !== "ok") return;
+    const reply = await call("POST", `/bookings/${booking.id}/drop-out`);
+    if (reply.status === 401) {
+      showSignIn(SESSION_ENDED);
+      return;
+    }
+    if (!reply.ok) {
+      message.textContent = await reasonFrom(reply);
+      return;
+    }
+    state.drafts.delete(booking.id);
+    await loadWeek();
+  });
 }
 
-async function loadNotices() {
+async function loadNotices(session = state.session) {
   const reply = await call("GET", "/notices");
+  if (session !== state.session) return;
   if (reply.status === 401) {
     showSignIn(SESSION_ENDED);
+    return;
+  }
+  if (!reply.ok) {
+    say(await reasonFrom(reply));
     return;
   }
   const notices = await reply.json();
@@ -399,87 +576,107 @@ function noticeItem(notice) {
   const item = el("li", notice.read ? "read" : "unread");
   item.append(el("span", "text", notice.text), " ", el("span", "note", notice.read ? "Read" : "Unread"));
   if (!notice.read) {
-    item.append(button("Mark as read", async () => {
+    const mark = button("Mark as read", () => guard(mark, async () => {
+      if ((await checkSession()) !== "ok") return;
       const reply = await call("POST", "/notices/read", { ids: [notice.id] });
       if (reply.status === 401) {
         showSignIn(SESSION_ENDED);
         return;
       }
+      if (!reply.ok) {
+        say(await reasonFrom(reply));
+        return;
+      }
       await loadNotices();
     }));
+    item.append(mark);
   }
   return item;
 }
 
-$("login-form").addEventListener("submit", async (event) => {
+$("login-form").addEventListener("submit", (event) => {
   event.preventDefault();
   const form = event.currentTarget;
-  const reply = await call("POST", "/login", {
-    member: form.elements.member.value,
-    pin: form.elements.pin.value,
+  guard(form.querySelector("button[type=submit]"), async () => {
+    const reply = await call("POST", "/login", {
+      member: form.elements.member.value,
+      pin: form.elements.pin.value,
+    });
+    form.elements.pin.value = "";
+    if (!reply.ok) {
+      say(await reasonFrom(reply));
+      return;
+    }
+    const signedIn = await reply.json();
+    state.weekStart = mondayOf(new Date());
+    enterApp(signedIn.member);
   });
-  form.elements.pin.value = "";
+});
+
+$("sign-out").addEventListener("click", () => guard($("sign-out"), async () => {
+  const reply = await call("POST", "/logout");
   if (!reply.ok) {
     say(await reasonFrom(reply));
     return;
   }
-  const signedIn = await reply.json();
-  state.weekStart = mondayOf(new Date());
-  enterApp(signedIn.member);
-});
-
-$("sign-out").addEventListener("click", async () => {
-  await call("POST", "/logout");
   showSignIn("Signed out.");
-});
+}));
 
-$("previous-week").addEventListener("click", () => {
-  state.weekStart = addDays(state.weekStart, -7);
-  loadWeek();
-});
+$("previous-week").addEventListener("click", () => goToWeek(addDays(state.weekStart, -7), false));
+$("next-week").addEventListener("click", () => goToWeek(addDays(state.weekStart, 7), false));
+$("this-week").addEventListener("click", () => goToWeek(mondayOf(new Date()), true));
 
-$("next-week").addEventListener("click", () => {
-  state.weekStart = addDays(state.weekStart, 7);
-  loadWeek();
-});
-
-$("this-week").addEventListener("click", () => {
-  state.weekStart = mondayOf(new Date());
-  loadWeek();
+$("toggle-new").addEventListener("click", (event) => {
+  const section = $("new-section");
+  section.hidden = !section.hidden;
+  event.currentTarget.setAttribute("aria-expanded", String(!section.hidden));
 });
 
 $("only-mine").addEventListener("change", (event) => {
   state.onlyMine = event.target.checked;
+  captureDrafts();
   renderWeek();
 });
 
 const newForm = $("new-booking");
 newForm.elements.whole_day.addEventListener("change", (event) => setWholeDay(newForm, event.target.checked));
-newForm.addEventListener("submit", async (event) => {
+newForm.addEventListener("submit", (event) => {
   event.preventDefault();
-  const message = newForm.querySelector(".form-message");
-  const wholeDay = newForm.elements.whole_day.checked;
-  const body = {
-    date: newForm.elements.date.value,
-    time: wholeDay ? WHOLE_DAY_TIME : newForm.elements.time.value,
-    duration: wholeDay ? WHOLE_DAY_MINUTES : Number(newForm.elements.duration.value),
-    title: newForm.elements.title.value,
-    members: checkedNames(newForm.querySelector('[data-kind="members"]')),
-    things: checkedNames(newForm.querySelector('[data-kind="things"]')),
-  };
-  const reply = await call("POST", "/bookings", body);
-  if (reply.status === 401) {
-    showSignIn(SESSION_ENDED);
-    return;
-  }
-  if (!reply.ok) {
-    message.textContent = await reasonFrom(reply);
-    return;
-  }
-  newForm.reset();
-  setWholeDay(newForm, false);
-  await loadWeek();
-  newForm.querySelector(".form-message").textContent = `Booked '${body.title}'.`;
+  guard(newForm.querySelector("button[type=submit]"), async () => {
+    const message = newForm.querySelector(".form-message");
+    message.textContent = "";
+    if ((await checkSession()) !== "ok") return;
+    const wholeDay = newForm.elements.whole_day.checked;
+    const body = {
+      date: newForm.elements.date.value,
+      time: wholeDay ? WHOLE_DAY_TIME : newForm.elements.time.value,
+      duration: wholeDay ? WHOLE_DAY_MINUTES : durationOf(newForm),
+      title: newForm.elements.title.value,
+      members: checkedNames(newForm.querySelector('[data-kind="members"]')),
+      things: checkedNames(newForm.querySelector('[data-kind="things"]')),
+    };
+    const reply = await call("POST", "/bookings", body);
+    if (reply.status === 401) {
+      showSignIn(SESSION_ENDED);
+      return;
+    }
+    if (!reply.ok) {
+      message.textContent = await reasonFrom(reply);
+      return;
+    }
+    newForm.reset();
+    newForm.saved = null;
+    setWholeDay(newForm, false);
+    state.newChoicesReady = false;
+    renderNewBookingChoices(true);
+    await loadWeek();
+    newForm.querySelector(".form-message").textContent = `Booked '${body.title}'.`;
+  });
+});
+
+window.addEventListener("focus", refreshWhenBackInView);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) refreshWhenBackInView();
 });
 
 // Start: a browser that is already signed in opens on this week; otherwise the sign-in form is shown.
@@ -489,6 +686,8 @@ newForm.addEventListener("submit", async (event) => {
     const me = await reply.json();
     state.weekStart = mondayOf(new Date());
     enterApp(me.member);
+  } else if (reply.status === 0) {
+    showSignIn(NETWORK_DOWN);
   } else {
     showSignIn("");
   }
