@@ -12,10 +12,12 @@ from fastapi import FastAPI, Query
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from pydantic import AfterValidator, BaseModel, Field, StringConstraints
+from pydantic import AfterValidator, BaseModel, Field, StringConstraints, StrictInt, model_validator
 
 DEFAULT_DB = Path(__file__).parent / "data" / "bookings.db"
 DEFAULT_CORS_ORIGINS = "http://localhost:5173"  # a Vite dev server
+DEFAULT_DURATION = 30  # minutes
+MINUTES_PER_DAY = 24 * 60
 
 
 def real_calendar_date(value: str) -> str:
@@ -52,10 +54,29 @@ Title = Annotated[
 ]
 
 
+Duration = Annotated[
+    StrictInt,
+    Field(ge=15, description="Whole minutes, at least 15", examples=[30]),
+]
+
+
+def minutes_of(time: str) -> int:
+    """Minutes since midnight for a validated HH:MM."""
+    hours, minutes = time.split(":")
+    return int(hours) * 60 + int(minutes)
+
+
 class NewBooking(BaseModel):
     date: Date
     time: Time
     title: Title
+    duration: Duration = DEFAULT_DURATION
+
+    @model_validator(mode="after")
+    def ends_by_midnight(self):
+        if minutes_of(self.time) + self.duration > MINUTES_PER_DAY:
+            raise ValueError("a booking must end by midnight of its own day; shorten it or start it earlier")
+        return self
 
 
 class Booking(BaseModel):
@@ -65,6 +86,7 @@ class Booking(BaseModel):
     date: str
     time: str
     title: str
+    duration: int
 
 
 def create_app(db_path: Path | str | None = None) -> FastAPI:
@@ -83,7 +105,7 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
         db.execute(
             "CREATE TABLE IF NOT EXISTS bookings ("
             "id INTEGER PRIMARY KEY AUTOINCREMENT, date TEXT NOT NULL, "
-            "time TEXT NOT NULL, title TEXT NOT NULL)"
+            "time TEXT NOT NULL, title TEXT NOT NULL, duration INTEGER NOT NULL)"
         )
 
     app = FastAPI(title="Bookings")
@@ -101,12 +123,26 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
         detail = [{key: problem[key] for key in ("type", "loc", "msg")} for problem in error.errors()]
         return JSONResponse(status_code=422, content={"detail": detail})
 
-    @app.post("/bookings", status_code=201)
-    def create_booking(booking: NewBooking) -> Booking:
+    @app.post("/bookings", status_code=201, response_model=None)
+    def create_booking(booking: NewBooking) -> Booking | JSONResponse:
+        start = minutes_of(booking.time)
         with connect() as db:
+            db.execute("BEGIN IMMEDIATE")  # the overlap check and the insert see the same bookings
+            existing = db.execute(
+                "SELECT id, time, duration, title FROM bookings WHERE date = ? ORDER BY time, id",
+                (booking.date,),
+            ).fetchall()
+            for other in existing:
+                other_start = minutes_of(other["time"])
+                if other_start < start + booking.duration and start < other_start + other["duration"]:
+                    clash = {key: other[key] for key in ("id", "time", "duration", "title")}
+                    return JSONResponse(
+                        status_code=409,
+                        content={"detail": "This overlaps an existing booking.", "clashing_booking": clash},
+                    )
             cursor = db.execute(
-                "INSERT INTO bookings (date, time, title) VALUES (?, ?, ?)",
-                (booking.date, booking.time, booking.title),
+                "INSERT INTO bookings (date, time, title, duration) VALUES (?, ?, ?, ?)",
+                (booking.date, booking.time, booking.title, booking.duration),
             )
         return Booking(id=cursor.lastrowid, **booking.model_dump())
 
@@ -114,7 +150,7 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
     def list_bookings(date: Annotated[Date, Query()]) -> list[Booking]:
         with connect() as db:
             rows = db.execute(
-                "SELECT id, date, time, title FROM bookings WHERE date = ? ORDER BY time, id", (date,)
+                "SELECT id, date, time, title, duration FROM bookings WHERE date = ? ORDER BY time, id", (date,)
             ).fetchall()
         return [Booking(**row) for row in rows]
 
