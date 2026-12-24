@@ -7,6 +7,7 @@ Text to speech: Kokoro, or the macOS `say` command if its files are missing.
 
 import ast
 import datetime
+import hashlib
 import http.client
 import json
 import operator
@@ -47,6 +48,7 @@ DEFAULT_BOOKINGS_MEMBER = "Alice"  # override with BOOKINGS_MEMBER: the member e
 DEFAULT_BOOKINGS_PIN = "1234"  # override with BOOKINGS_PIN: that member's PIN, for signing in to the backend
 BOOKINGS_TIMEOUT = 10  # seconds
 BOOKINGS_TOKENS: dict = {}  # (backend address, member) -> token. In memory only: a restart signs in again.
+REFUSED_SIGN_INS: set = set()  # (address, member, digest of PIN) the backend refused with a 401. In memory only.
 SYSTEM_PROMPT = (
     "Your answers are read aloud by a text-to-speech voice. Reply in a few short "
     "spoken sentences, in plain text with no markdown, lists, code or emoji. "
@@ -146,9 +148,23 @@ def bookings_pin() -> str:
     return (os.environ.get("BOOKINGS_PIN") or "").strip() or DEFAULT_BOOKINGS_PIN
 
 
+def wrong_pin_text(member: str) -> str:
+    return (
+        f"the bookings service refused the sign-in as {member}: wrong member or PIN. "
+        "Check BOOKINGS_MEMBER and BOOKINGS_PIN in .env."
+    )
+
+
 def sign_in(base: str, member: str) -> str:
-    """Sign in as the member with the PIN from the settings, and keep the token. The PIN is never reported."""
-    body = {"member": member, "pin": bookings_pin()}
+    """Sign in as the member with the PIN from the settings, and keep the token. The PIN is never reported.
+
+    A PIN the backend refused is remembered for this run, so it is not sent again. A lock (429) is not.
+    """
+    pin = bookings_pin()
+    refusal = (base, member, hashlib.sha256(pin.encode()).hexdigest())
+    if refusal in REFUSED_SIGN_INS:
+        raise BookingsError(wrong_pin_text(member))
+    body = {"member": member, "pin": pin}
     try:
         request = urllib.request.Request(
             base + "/login", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"}
@@ -157,10 +173,8 @@ def sign_in(base: str, member: str) -> str:
             reply = json.load(response)
     except urllib.error.HTTPError as error:
         if error.code == 401:
-            raise BookingsError(
-                f"the bookings service refused the sign-in as {member}: wrong member or PIN. "
-                "Check BOOKINGS_MEMBER and BOOKINGS_PIN in .env."
-            ) from error
+            REFUSED_SIGN_INS.add(refusal)
+            raise BookingsError(wrong_pin_text(member)) from error
         if error.code == 429:
             raise BookingsError(
                 f"too many wrong PINs for {member}, so the bookings service is not accepting sign-in for a few "

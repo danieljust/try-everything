@@ -81,6 +81,7 @@ def no_member_setting(monkeypatch):
 def no_signed_in_tokens(monkeypatch):
     """Each test starts signed out: the app keeps its tokens between calls, so they must not leak."""
     monkeypatch.setattr("voice.BOOKINGS_TOKENS", {}, raising=False)
+    monkeypatch.setattr("voice.REFUSED_SIGN_INS", set(), raising=False)
 
 
 @pytest.fixture

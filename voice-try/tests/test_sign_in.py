@@ -2,6 +2,7 @@ import json
 import socket
 from pathlib import Path
 
+import voice
 from voice import run_tool
 
 ENV_EXAMPLE = Path(__file__).parent.parent / ".env.example"
@@ -103,6 +104,52 @@ def test_a_wrong_pin_found_during_the_retry_is_reported_not_looped(backend):
     assert result.startswith("Error:") and "wrong member or PIN" in result
     assert len(backend.logins) == 2
     assert len(backend.requests) == 1
+
+
+def test_a_refused_pin_is_remembered_and_not_sent_to_the_backend_again(backend):
+    backend.login_status, backend.login_reply = 401, {"detail": "Wrong member or PIN."}
+
+    first = run_tool(*BOOK)
+    second = run_tool(*BOOK)
+    third = run_tool(*LIST)
+
+    assert first == second == third
+    assert first.startswith("Error:") and "wrong member or PIN" in first
+    assert len(backend.logins) == 1
+    assert backend.requests == []
+
+
+def test_a_changed_pin_is_sent_to_the_backend_after_a_refusal(backend, monkeypatch):
+    backend.next_login_statuses = [401]
+    backend.status, backend.reply = 201, SAVED
+    run_tool(*BOOK)
+
+    monkeypatch.setenv("BOOKINGS_PIN", "5566")
+    result = run_tool(*BOOK)
+
+    assert len(backend.logins) == 2 and backend.logins[1]["pin"] == "5566"
+    assert result.startswith("Booked:")
+
+
+def test_a_refused_pin_is_not_kept_in_the_clear(backend, monkeypatch):
+    monkeypatch.setenv("BOOKINGS_PIN", "5566")
+    backend.login_status, backend.login_reply = 401, {"detail": "Wrong member or PIN."}
+
+    run_tool(*BOOK)
+
+    assert "5566" not in repr(voice.REFUSED_SIGN_INS)
+
+
+def test_a_lock_is_not_remembered_so_a_later_try_is_sent(backend):
+    backend.next_login_statuses = [429]
+    backend.status, backend.reply = 201, SAVED
+
+    first = run_tool(*BOOK)
+    second = run_tool(*BOOK)
+
+    assert first.startswith("Error:") and "too many wrong PINs" in first
+    assert second.startswith("Booked:")
+    assert len(backend.logins) == 2
 
 
 def test_a_locked_member_is_reported_without_retrying_the_sign_in(backend):
