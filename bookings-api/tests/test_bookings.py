@@ -1,5 +1,6 @@
 import importlib.util
 import shutil
+import threading
 from pathlib import Path
 
 import pytest
@@ -12,13 +13,18 @@ DEV_SERVER = "http://localhost:5173"
 STRANGER = "http://evil.example"
 PREFLIGHT = {"Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": "content-type"}
 LUNCH = {"date": "2026-12-24", "time": "12:00", "title": "Lunch with Stefan"}
+LUNCH_RECORD = {**LUNCH, "duration": 30}
+
+
+def booking(time, duration, title="Booking", date="2026-12-24"):
+    return {"date": date, "time": time, "title": title, "duration": duration}
 
 
 def test_creating_a_booking_returns_it_with_an_id(client):
     response = client.post("/bookings", json=LUNCH)
 
     assert response.status_code == 201
-    assert response.json() == {"id": 1, **LUNCH}
+    assert response.json() == {"id": 1, **LUNCH_RECORD}
 
 
 def test_listing_a_day_returns_its_bookings(client):
@@ -27,18 +33,18 @@ def test_listing_a_day_returns_its_bookings(client):
     response = client.get("/bookings", params={"date": "2026-12-24"})
 
     assert response.status_code == 200
-    assert response.json() == [{"id": 1, **LUNCH}]
+    assert response.json() == [{"id": 1, **LUNCH_RECORD}]
 
 
-def test_a_day_is_sorted_by_time_then_id(client):
-    for time, title in [("15:00", "Dentist"), ("09:00", "Standup"), ("09:00", "Coffee")]:
+def test_a_day_is_sorted_by_time(client):
+    for time, title in [("15:00", "Dentist"), ("09:00", "Standup"), ("09:30", "Coffee")]:
         client.post("/bookings", json={"date": "2026-12-24", "time": time, "title": title})
 
     response = client.get("/bookings", params={"date": "2026-12-24"})
 
     assert [(b["time"], b["title"]) for b in response.json()] == [
         ("09:00", "Standup"),
-        ("09:00", "Coffee"),
+        ("09:30", "Coffee"),
         ("15:00", "Dentist"),
     ]
 
@@ -59,13 +65,22 @@ def test_bookings_on_other_days_are_not_listed(client):
     assert [b["title"] for b in response.json()] == ["Lunch with Stefan"]
 
 
-def test_two_bookings_at_the_same_date_and_time_are_both_kept(client):
+def test_two_bookings_get_distinct_ids(client):
     first = client.post("/bookings", json=LUNCH)
-    second = client.post("/bookings", json=LUNCH)
+    second = client.post("/bookings", json=booking("15:00", 30, "Dentist"))
 
     assert first.status_code == second.status_code == 201
     assert first.json()["id"] != second.json()["id"]
-    assert len(client.get("/bookings", params={"date": "2026-12-24"}).json()) == 2
+
+
+def test_two_bookings_at_the_same_date_and_time_clash(client):
+    first = client.post("/bookings", json=LUNCH)
+    second = client.post("/bookings", json=LUNCH)
+
+    assert first.status_code == 201
+    assert second.status_code == 409
+    assert second.json()["clashing_booking"] == {"id": 1, "time": "12:00", "duration": 30, "title": "Lunch with Stefan"}
+    assert len(client.get("/bookings", params={"date": "2026-12-24"}).json()) == 1
 
 
 @pytest.mark.parametrize(
@@ -185,3 +200,167 @@ def test_without_a_setting_the_database_is_in_a_data_folder_beside_the_server(tm
 
     assert (tmp_path / "data" / "bookings.db").exists()
     assert "data/" in (PROJECT / ".gitignore").read_text().split()
+
+
+# Durations: how long a booking lasts, in whole minutes.
+
+
+def test_a_booking_without_a_duration_lasts_30_minutes(client):
+    response = client.post("/bookings", json=LUNCH)
+
+    assert response.status_code == 201
+    assert response.json()["duration"] == 30
+
+
+def test_a_duration_given_in_minutes_is_kept_and_listed(client):
+    response = client.post("/bookings", json={**LUNCH, "duration": 90})
+
+    assert response.status_code == 201
+    assert response.json()["duration"] == 90
+    listed = client.get("/bookings", params={"date": "2026-12-24"}).json()
+    assert listed == [{"id": 1, **LUNCH, "duration": 90}]
+
+
+def test_the_shortest_allowed_duration_is_15_minutes(client):
+    assert client.post("/bookings", json={**LUNCH, "duration": 15}).status_code == 201
+
+
+@pytest.mark.parametrize("duration", [14, 0, -30])
+def test_a_duration_under_15_minutes_is_rejected(client, duration):
+    response = client.post("/bookings", json={**LUNCH, "duration": duration})
+
+    assert response.status_code == 422
+    assert "duration" in str(response.json()["detail"])
+
+
+@pytest.mark.parametrize("duration", [30.5, "soon", "60", True, None])
+def test_a_duration_that_is_not_a_whole_number_is_rejected(client, duration):
+    response = client.post("/bookings", json={**LUNCH, "duration": duration})
+
+    assert response.status_code == 422
+    assert "duration" in str(response.json()["detail"])
+
+
+# Midnight: a booking must end by midnight of its own day.
+
+
+def test_a_booking_that_runs_past_midnight_is_rejected_with_a_reason(client):
+    response = client.post("/bookings", json={**LUNCH, "time": "13:00", "duration": 1440})
+
+    assert response.status_code == 422
+    assert "midnight" in str(response.json()["detail"]).lower()
+    assert client.get("/bookings", params={"date": "2026-12-24"}).json() == []
+
+
+def test_a_booking_that_ends_exactly_at_midnight_is_accepted(client):
+    assert client.post("/bookings", json={**LUNCH, "time": "23:45", "duration": 15}).status_code == 201
+
+
+def test_a_booking_one_minute_past_midnight_is_rejected(client):
+    assert client.post("/bookings", json={**LUNCH, "time": "23:46", "duration": 15}).status_code == 422
+
+
+def test_a_whole_day_booking_from_midnight_is_accepted(client):
+    response = client.post("/bookings", json={**LUNCH, "time": "00:00", "duration": 1440})
+
+    assert response.status_code == 201
+    assert response.json()["duration"] == 1440
+
+
+# Overlap: a booking may not overlap another on the same day.
+
+
+def test_a_booking_that_starts_at_the_same_time_as_another_clashes(client):
+    client.post("/bookings", json=booking("10:00", 60, "Dentist"))
+
+    response = client.post("/bookings", json=booking("10:00", 30, "Haircut"))
+
+    assert response.status_code == 409
+    assert response.json()["clashing_booking"] == {"id": 1, "time": "10:00", "duration": 60, "title": "Dentist"}
+
+
+def test_a_booking_inside_another_clashes(client):
+    client.post("/bookings", json=booking("10:00", 120, "Workshop"))
+
+    response = client.post("/bookings", json=booking("10:30", 30, "Coffee"))
+
+    assert response.status_code == 409
+    assert response.json()["clashing_booking"]["title"] == "Workshop"
+
+
+def test_a_booking_that_contains_another_clashes(client):
+    client.post("/bookings", json=booking("10:15", 15, "Call"))
+
+    response = client.post("/bookings", json=booking("10:00", 60, "Long meeting"))
+
+    assert response.status_code == 409
+    assert response.json()["clashing_booking"]["title"] == "Call"
+
+
+def test_a_booking_that_overlaps_by_one_minute_clashes(client):
+    client.post("/bookings", json=booking("10:00", 30, "Standup"))
+
+    response = client.post("/bookings", json=booking("10:29", 30, "Review"))
+
+    assert response.status_code == 409
+    assert response.json()["clashing_booking"] == {"id": 1, "time": "10:00", "duration": 30, "title": "Standup"}
+
+
+def test_a_clashing_booking_is_not_stored(client):
+    client.post("/bookings", json=booking("10:00", 30, "Standup"))
+
+    client.post("/bookings", json=booking("10:29", 30, "Review"))
+
+    listed = client.get("/bookings", params={"date": "2026-12-24"}).json()
+    assert [b["title"] for b in listed] == ["Standup"]
+
+
+def test_a_booking_on_another_day_at_the_same_time_does_not_clash(client):
+    client.post("/bookings", json=booking("10:00", 30, "Standup"))
+
+    response = client.post("/bookings", json=booking("10:00", 30, "Standup", date="2026-12-25"))
+
+    assert response.status_code == 201
+
+
+def test_back_to_back_bookings_are_accepted_in_both_orders(client):
+    client.post("/bookings", json=booking("10:00", 30, "Standup"))
+
+    after = client.post("/bookings", json=booking("10:30", 30, "Review"))
+    before = client.post("/bookings", json=booking("09:30", 30, "Coffee"))
+
+    assert after.status_code == 201
+    assert before.status_code == 201
+
+
+def test_the_openapi_schema_describes_the_create_responses(client):
+    schema = client.get("/openapi.json").json()
+    operation = schema["paths"]["/bookings"]["post"]
+
+    assert operation["responses"]["201"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/Booking"
+    }
+    assert "409" in operation["responses"]
+
+
+def test_concurrent_identical_requests_create_exactly_one_booking(tmp_path):
+    """Without an immediate transaction, a dozen parallel requests all pass the overlap check."""
+    for round_number in range(3):
+        with TestClient(create_app(db_path=tmp_path / f"race{round_number}.db")) as client:
+            barrier = threading.Barrier(12)
+            statuses = []
+            lock = threading.Lock()
+
+            def send():
+                barrier.wait()
+                status = client.post("/bookings", json=LUNCH).status_code
+                with lock:
+                    statuses.append(status)
+
+            threads = [threading.Thread(target=send) for _ in range(12)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+
+        assert sorted(statuses) == [201] + [409] * 11
