@@ -10,6 +10,21 @@ def isolated_database(tmp_path, monkeypatch):
     monkeypatch.setenv("BOOKINGS_DB", str(tmp_path / "guard.db"))
 
 
+@pytest.fixture(autouse=True)
+def no_outside_services(tmp_path, monkeypatch):
+    """No test reaches a real model router or Langfuse, even when this machine's environment has their keys.
+
+    The router is pointed at a port nothing listens on, the Langfuse keys are removed, and no .env file is read.
+    A test that needs the router or Langfuse supplies a stand-in itself.
+    """
+    monkeypatch.setenv("ROUTER_URL", "http://127.0.0.1:9/v1/chat/completions")
+    monkeypatch.delenv("FREELLMAPI_API_KEY", raising=False)
+    monkeypatch.delenv("LANGFUSE_PUBLIC_KEY", raising=False)
+    monkeypatch.delenv("LANGFUSE_SECRET_KEY", raising=False)
+    monkeypatch.delenv("LANGFUSE_BASE_URL", raising=False)
+    monkeypatch.setenv("BOOKINGS_ENV_FILE", str(tmp_path / "no-such.env"))
+
+
 @pytest.fixture
 def sign_in():
     """Signs a TestClient in with a Member's PIN. The client keeps the session cookie."""

@@ -2,7 +2,7 @@
 
 A small REST server that stores bookings in SQLite. It creates a booking, changes it, cancels it, and lists the bookings of one day. Each booking is for one or more Members and may use Things. A web UI or an AI client (such as the voice app in `../voice-try`) calls it over HTTP. Each Member signs in with a PIN, and every booking records who made it. Members are told, in notices, when someone else books, changes, cancels or leaves a booking that includes them.
 
-Only this server touches the database. Clients go through the API. The server needs no model, no provider keys and no internet.
+Only this server touches the database. Clients go through the API. The bookings themselves need no model, no provider keys and no internet. Typed commands (below) are the one part that calls a model, through a local router, and they are optional.
 
 ## Setup
 
@@ -13,7 +13,9 @@ python3 -m venv .venv
 .venv/bin/pip install -r requirements-dev.txt
 ```
 
-`requirements.txt` has only what the server needs (FastAPI, uvicorn). `requirements-dev.txt` adds the test tools.
+`requirements.txt` has what the server needs: FastAPI, uvicorn, and for typed commands Presidio with its spaCy English model, Langfuse and python-dotenv. The model is installed from its GitHub release by its exact URL, so the first install needs the internet. `requirements-dev.txt` adds the test tools, including Playwright for the browser tests (it uses the installed Google Chrome and never needs `playwright install`).
+
+To set typed commands up, copy `.env.example` to `.env` in this folder and fill in the values you need (see Typed commands). `.env` is git-ignored.
 
 ## Run
 
@@ -46,6 +48,8 @@ Tests go through the HTTP API with a temporary database. They never touch `data/
 `tests/test_admin_browser.py` starts the server on a free port with a temporary database, and drives the Google Chrome installed on this Mac (`chromium.launch(channel="chrome")`) through the admin panel. It is skipped, with the reason shown, if Chrome is not at `/Applications/Google Chrome.app`. It needs no browser download, so do not run `playwright install`.
 
 `tests/test_week_browser.py` does the same for the week view, at desktop width and at 390px. It clicks every button and control, fixes the browser's clock to a known week, and fails on any console or page error that is not an expected refusal. `tests/test_week_view.py` checks what the server sends for `/` and the rules the page's files follow.
+
+`tests/test_commands.py` tests typed commands at the router seam: a stand-in router records every request, and a fake Langfuse records every trace. The privacy test runs real Presidio and a real HTTP stand-in router, and asserts that no Member name is in anything sent. `tests/test_commands_browser.py` clicks every command control in Chrome against a stand-in router. The test environment never reaches a real router or Langfuse, even when this machine has their keys: `tests/conftest.py` points the router at a closed port, removes the Langfuse keys, and reads no `.env` file.
 
 ## API
 
@@ -319,12 +323,35 @@ The family's web page. With the server running, open http://127.0.0.1:8000/ in a
 - **Sign in** with your Member name and PIN (for local development, `Alice` or `Bob` with `1234`). The browser stays signed in after a reload, until you press **Sign out**. If your session ends, the sign-in form comes back with a message. If another tab signs in as someone else, this page switches to that Member when you come back to it.
 - **The week** opens on the current Monday to Sunday, worked out from this computer's date, and is the first thing on the page. **Previous week**, **This week** and **Next week** move through the weeks. **This week** keeps following the calendar, so a page left open on the current week moves on by itself. Each day lists everyone's Bookings. Tick **Only mine** to show just the Bookings you are in. The page refreshes when you come back to it.
 - **New booking** opens the form behind its button. It takes a date, a time, a duration in minutes (an empty box means 30), a title, the Members and the Things. Tick **Whole day** for a booking from 00:00 that lasts 1440 minutes (it shows as "All day"); untick it and the time and duration come back as they were. A clash is shown next to the form and names who or what is busy and in which Booking. A refused value, such as a duration under 15, is shown the same way.
+- **Ask the agent** takes a typed command (see Typed commands). It shows the reply, and for a create, move or cancel it shows what was understood with **Confirm** and **Cancel**. Nothing changes until Confirm.
 - **Notices** are collapsed under their unread count. Open them to see the list (it scrolls), and **Mark as read** clears one.
 - **Edit** opens a form under a Booking, with its own values. Only changed fields are sent. A Member or Thing that has since been removed from the family stays shown, disabled. If a change to the Members or Things would take a removed one off the Booking, the page says so and asks you to save again to confirm.
 - **Cancel booking** asks first, and removes the Booking for everyone. **Drop out** leaves a Booking you are in, and the rest of its Members keep it. Edit and Cancel show for the Members of a Booking and the Member who made it. Drop out shows only for Members of it.
 - Typed values in the New booking form and in an open edit form are kept when the week changes, when you press Only mine, or when the page refreshes. A button is switched off while its request is sent. A failed request (no connection, or the server refusing it) is shown in a message next to what you were doing, and the week stays as it was.
 
 The server still listens on `127.0.0.1`, so only this machine can open the page. Phones on home Wi-Fi are not set up yet.
+
+## Typed commands
+
+A Member types a command in plain English, in the week view's **Ask the agent** box or with `POST /commands`. The agent shows what it understood, and changes nothing until the Member confirms.
+
+- **Look-ups** (what is on a day) are answered at once.
+- **Create, move and cancel** come back as a proposal: the understood change, with an id. **Confirm** makes it and **Cancel** discards it. A proposal belongs to the Member who asked for it, works once, and expires after 5 minutes. A move shows each change as it was and as it will be (`members Alice -> Alice, Bob`). Moves add or remove Members and Things, and a move that changes nothing, ends after midnight, adds someone already in, removes someone not in, or leaves no Member is refused before a proposal is made. A proposal remembers the Booking as it was; if it has changed when Confirm is pressed, nothing is done. Confirming runs the same code as the booking routes, so permissions and clashes are checked again, and a refusal names who or what is busy.
+- A create that names no Member books for the Member typing, who is also included when the command says 'with' someone. The model sees only a placeholder for that Member, never their name.
+- If several Bookings match, the agent asks which one, with their times.
+- The model is shown only the masked command, and it answers with one tool call (create, move, cancel, list, or cannot help). The backend finds the Booking, checks it, and writes every reply. Booking data, listings and results are never sent to the model.
+- The routes are `POST /commands` with `{"text": ...}`, which answers with either `answer` or `proposal` (`id` and `understood`), then `POST /commands/{id}/confirm` and `POST /commands/{id}/cancel`. All need a signed-in Member.
+- Each command makes one request to the router. A router that is down, a model answer that cannot be read, an unknown name or a command over 500 characters is refused with a clear message, and nothing changes.
+
+**The router.** The model is reached through the FreeLLMAPI router that the voice app uses (`../voice-try/README.md`). Start FreeLLMAPI, then set `FREELLMAPI_API_KEY` to its unified key. `ROUTER_URL` defaults to `http://127.0.0.1:3001/v1/chat/completions` and `COMMAND_MODEL` to `auto:voice`, the same chain the voice app uses. The model also gets today's date and weekday, so it can work out "Friday".
+
+**What is masked before anything leaves this machine.** Spans are found in the original text: Presidio (with its English spaCy model) finds person names, email addresses, credit card numbers, IBAN codes and IP addresses, and a phone pattern finds phone numbers in plain forms such as `+44 7700 900123` and `555-0134` (a calendar date is never one). Every name in the Member list, including removed Members, is matched by its letters alone, in any case and form (Weiß, WEISS), with separators, possessives, glued names (`AliceandBob`) and trailing letters (`Bobs`) all still matching; a part of a multi-word name (`Bob` in `Bob Smith`) counts as that Member. Overlapping spans become one, as wide as all of them, and each is replaced once, so the result does not depend on the order things are found. Over-masking is accepted; leaking a name is not. The placeholders are put back locally, in the arguments of the tool the model picked: a name goes back to the Member's name as stored, and a title keeps the words as the Member typed them. A placeholder that comes back without its brackets, or one this command did not make, is refused. If masking fails for any reason, nothing is sent and the Member is told so.
+
+**What is not masked.** Booking titles are not masked, so a title such as "dentist" reaches the model and Langfuse. Dates, times and durations are not masked, and neither are Thing names such as the car or the PS5. Presidio is not perfect: in testing it missed a lower-case name in "lunch with mark and tom". A person name that is neither a Member nor found by Presidio can reach the model in the clear. Add a name to the Member list and it is masked from then on.
+
+**Langfuse.** Set `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` (and `LANGFUSE_BASE_URL` for a self-hosted server) to trace. Each model call is traced with only the masked request and the masked reply. Restored text and exception messages are never traced. Without the keys nothing is traced.
+
+**Settings.** The backend reads `bookings-api/.env` when it starts, if the file is there, and the real environment wins over it. `BOOKINGS_ENV_FILE` points it at another file. Proposals are kept in memory, so a restart drops them, and nothing is changed by a dropped proposal.
 
 ## Seed script
 
@@ -350,7 +377,13 @@ Set these as environment variables before starting the server.
 | `CORS_ORIGINS` | `http://localhost:5173` | Comma-separated browser origins allowed to call the API, with credentials (the session cookie and the `Authorization` header). Others get no CORS headers. |
 | `ADMIN_USER` | `admin` | The admin panel's username. Local development only: set your own before any other use. |
 | `ADMIN_PASSWORD` | `admin` | The admin panel's password. Local development only: set your own before any other use. |
+| `ROUTER_URL` | `http://127.0.0.1:3001/v1/chat/completions` | The model router that typed commands use. |
+| `FREELLMAPI_API_KEY` | none | The router's unified key. Without it, typed commands report that the agent is not available. |
+| `COMMAND_MODEL` | `auto:voice` | The router's model chain for typed commands. |
+| `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY` | none | Both are needed to trace typed commands. Without them nothing is traced. |
+| `LANGFUSE_BASE_URL` | `https://cloud.langfuse.com` | Where the traces go. |
+| `BOOKINGS_ENV_FILE` | `.env` in this folder | The file read at start-up for the settings above. Environment variables win over it. |
 
 ## Not included
 
-Fetching one booking, a health check, timezones, bookings that cross midnight, overlap checks across days, calendars, and repeating bookings. Members and Things are managed in the admin panel above, and PINs are set there too. A session has no expiry other than logout. Notices are read through the API only: no push, email or other messages.
+Fetching one booking, a health check, timezones, bookings that cross midnight, overlap checks across days, calendars, and repeating bookings. Typed commands do not drop out of a Booking, and their titles are not masked. Members and Things are managed in the admin panel above, and PINs are set there too. A session has no expiry other than logout. Notices are read through the API only: no push, email or other messages.

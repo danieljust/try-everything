@@ -1,10 +1,11 @@
 """Bookings backend: sign in with a PIN; create, change, cancel and drop out of bookings; list a day's bookings;
-read notices about them."""
+read notices about them; and typed commands, which change nothing until the Member confirms them."""
 
 import contextlib
 import datetime
 import hashlib
 import hmac
+import json
 import math
 import os
 import secrets
@@ -16,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Callable, NamedTuple
 
+from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi import Path as PathParam
 from fastapi.exceptions import RequestValidationError
@@ -23,10 +25,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import (
-    AfterValidator, BaseModel, ConfigDict, Field, StringConstraints, StrictInt, ValidationError, model_validator,
+    AfterValidator, BaseModel, ConfigDict, Field, StringConstraints, StrictInt, TypeAdapter, ValidationError,
+    model_validator,
 )
 
+import commands
+
 DEFAULT_DB = Path(__file__).parent / "data" / "bookings.db"
+DEFAULT_ENV_FILE = Path(__file__).parent / ".env"  # read at start-up when present; real environment settings win
 STATIC_DIR = Path(__file__).parent / "static"  # the admin panel's page, script and style
 DEFAULT_ADMIN_USER = "admin"  # local development only: set ADMIN_USER and ADMIN_PASSWORD before any other use
 DEFAULT_ADMIN_PASSWORD = "admin"
@@ -217,6 +223,39 @@ class MarkRead(BaseModel):
     ids: list[NoticeId] = Field(max_length=500, description="Ids of your own notices; other ids are ignored")
 
 
+class CommandIn(BaseModel):
+    text: Annotated[
+        str,
+        StringConstraints(strip_whitespace=True, min_length=1, max_length=commands.COMMAND_LIMIT),
+        AfterValidator(visible_text),
+    ]
+
+
+class ProposalView(BaseModel):
+    id: str
+    understood: str
+
+
+class CommandAnswer(BaseModel):
+    """Either an answer, or a proposal that changes nothing until its id is confirmed. ``refused`` means the command
+    was turned down, so the text the Member typed is still wanted."""
+
+    answer: str | None = None
+    proposal: ProposalView | None = None
+    refused: bool = False
+
+
+@dataclass
+class Proposal:
+    """A change a Member asked for by command, waiting for their OK. Single use, per Member, and it expires."""
+
+    member_id: int
+    action: str  # "create", "move" or "cancel"
+    payload: dict  # for a move or a cancel, the Booking's snapshot as it was when proposed
+    understood: str
+    expires: float
+
+
 RowId = Annotated[int, PathParam(ge=1, le=MAX_ID, description="The id of a Member or Thing")]
 
 
@@ -260,9 +299,22 @@ class PinFailures:
     locked_until: float | None = None
 
 
-def create_app(db_path: Path | str | None = None, clock: Callable[[], float] = time.monotonic) -> FastAPI:
+def create_app(
+    db_path: Path | str | None = None,
+    clock: Callable[[], float] = time.monotonic,
+    router: Callable[[dict], dict] | None = None,
+    tracer=None,
+) -> FastAPI:
+    """The app. ``router`` and ``tracer`` default to the real model router and Langfuse, set from the environment;
+    tests pass stand-ins. Without a tracer (no Langfuse keys), nothing is traced."""
+    load_dotenv(os.environ.get("BOOKINGS_ENV_FILE") or DEFAULT_ENV_FILE, override=False)
     db_path = Path(db_path or os.environ.get("BOOKINGS_DB") or DEFAULT_DB)
     db_path.parent.mkdir(parents=True, exist_ok=True)
+    router_url, router_key, command_model = commands.router_settings()
+    call_router = router or (lambda body: commands.post_router(router_url, router_key, body))
+    tracer = tracer if tracer is not None else commands.tracer_from_env()
+    proposals: dict[str, Proposal] = {}  # in memory: a restart drops the proposals, so nothing is changed by them
+    proposals_lock = threading.Lock()
     admin_user = os.environ.get("ADMIN_USER") or DEFAULT_ADMIN_USER  # an empty setting means the default
     admin_password = os.environ.get("ADMIN_PASSWORD") or DEFAULT_ADMIN_PASSWORD
     # Fingerprint of the admin credential: sessions made under another one are refused.
@@ -472,6 +524,10 @@ def create_app(db_path: Path | str | None = None, clock: Callable[[], float] = t
         },
     )
     def create_booking(booking: NewBooking, maker: Member = Depends(signed_in)) -> Booking | JSONResponse:
+        return place_booking(maker, booking)
+
+    def place_booking(maker: Member, booking: NewBooking) -> Booking | JSONResponse:
+        """Books it, or refuses it with the reason. The route and a confirmed command both come here."""
         with connect() as db:
             db.execute("BEGIN IMMEDIATE")  # the clash check and the insert see the same bookings
             member_ids, unknown = lookup(db, MEMBERS, booking.members)
@@ -529,9 +585,20 @@ def create_app(db_path: Path | str | None = None, clock: Callable[[], float] = t
     def change_booking(
         booking_id: BookingId, changes: BookingChanges, actor: Member = Depends(signed_in)
     ) -> Booking | JSONResponse:
+        return revise_booking(actor, booking_id, changes)
+
+    def revise_booking(
+        actor: Member, booking_id: int, changes: BookingChanges, expected: dict | None = None
+    ) -> Booking | JSONResponse:
+        """Changes a booking, or refuses it with the reason. The route and a confirmed command both come here.
+
+        ``expected`` is the snapshot a confirmed command was shown: if the booking is not as it was, nothing changes.
+        """
         with connect() as db:
             db.execute("BEGIN IMMEDIATE")  # the access check, the clash check and the write see the same data
             current, members, things = booking_for(db, booking_id, actor)
+            if expected is not None and expected != snapshot_now(current, members, things):
+                return JSONResponse(status_code=409, content={"detail": CHANGED_SINCE})
             merged = {
                 "date": current["date"], "time": current["time"], "title": current["title"],
                 "duration": current["duration"], "members": list(members.values()), "things": list(things.values()),
@@ -584,15 +651,21 @@ def create_app(db_path: Path | str | None = None, clock: Callable[[], float] = t
         },
     )
     def cancel_booking(booking_id: BookingId, actor: Member = Depends(signed_in)) -> Response:
+        cancel_for(actor, booking_id)
+        return Response(status_code=204)
+
+    def cancel_for(actor: Member, booking_id: int, expected: dict | None = None) -> None:
+        """Removes a booking for everyone, or raises 403, 404 or 409. The route and a confirmed command both come here."""
         with connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            current, members, _ = booking_for(db, booking_id, actor)
+            current, members, things = booking_for(db, booking_id, actor)
+            if expected is not None and expected != snapshot_now(current, members, things):
+                raise HTTPException(status_code=409, detail=CHANGED_SINCE)
             notify_all(
                 db, actor, involved(members, current),
                 f"cancelled {describe(current['title'], current['date'], current['time'])}.",
             )
             remove_booking(db, booking_id)
-        return Response(status_code=204)
 
     @app.post(
         "/bookings/{booking_id}/drop-out",
@@ -666,6 +739,310 @@ def create_app(db_path: Path | str | None = None, clock: Callable[[], float] = t
                 f"SELECT name FROM {THINGS} WHERE removed = 0 ORDER BY name COLLATE NOCASE"
             ).fetchall()
         return [row["name"] for row in rows]
+
+    # Typed commands. The model only picks a tool (commands.py). The backend writes every reply, finds the booking
+    # itself, and changes Bookings only through the same code as the routes above, and only after the Member's OK.
+
+    def remember(member: Member, action: str, payload: dict, understood: str) -> CommandAnswer:
+        proposal_id = secrets.token_urlsafe(16)
+        now = clock()
+        with proposals_lock:
+            for key in [key for key, held in proposals.items() if now >= held.expires]:
+                del proposals[key]
+            proposals[proposal_id] = Proposal(
+                member_id=member.id, action=action, payload=payload, understood=understood,
+                expires=now + commands.PROPOSAL_SECONDS,
+            )
+        return CommandAnswer(proposal=ProposalView(id=proposal_id, understood=understood))
+
+    def take_proposal(proposal_id: str, member: Member) -> Proposal:
+        """The Member's own proposal, removed so that it is used once. Anything else is a 404."""
+        with proposals_lock:
+            held = proposals.get(proposal_id)
+            if held is None or held.member_id != member.id:
+                raise HTTPException(status_code=404, detail="No such proposal. Ask again.")
+            del proposals[proposal_id]
+        if clock() >= held.expires:
+            raise HTTPException(status_code=404, detail="That proposal has expired. Ask again.")
+        return held
+
+    def unavailable(message: str) -> JSONResponse:
+        return JSONResponse(status_code=503, content={"detail": commands.refusal_text(message)})
+
+    def refused(status: int, reason: str) -> JSONResponse:
+        return JSONResponse(status_code=status, content={"detail": commands.refusal_text(reason)})
+
+    def refusal_reason(response: JSONResponse) -> str:
+        """The words a booking route's refusal carries: a clash names who is busy and where, else its detail."""
+        content = json.loads(response.body)
+        if "clashing_booking" in content:
+            other = content["clashing_booking"]
+            return (f"Clash: {', '.join(content['busy'])} busy in '{other['title']}' "
+                    f"({other['time']}, {other['duration']} min, made by {other['made_by']})")
+        detail = content.get("detail")
+        if isinstance(detail, list):
+            return "; ".join(problem["msg"].removeprefix("Value error, ") for problem in detail)
+        return str(detail)
+
+    def day_of(value) -> str:
+        try:
+            return TypeAdapter(Date).validate_python(value)
+        except ValidationError:
+            raise commands.Unclear(commands.refusal_text("That is not a real day")) from None
+
+    def problems(error: ValidationError) -> str:
+        return commands.refusal_text("; ".join(
+            f"{'/'.join(str(part) for part in problem['loc']) or 'value'}: "
+            f"{problem['msg'].removeprefix('Value error, ')}"
+            for problem in error.errors()
+        ))
+
+    def snapshot_of(booking: Booking) -> dict:
+        return {"date": booking.date, "time": booking.time, "title": booking.title, "duration": booking.duration,
+                "members": sorted(booking.members), "things": sorted(booking.things)}
+
+    def may_act(member: Member, booking: Booking) -> bool:
+        """A Member of the booking, or the one who made it: the same rule as the routes."""
+        return member.name in booking.members or booking.made_by == member.name
+
+    def target_booking(member: Member, arguments: dict, date_key: str, title_key: str, time_key: str) -> Booking:
+        """The one booking a move or a cancel means, among those this Member may act on. Otherwise Unclear."""
+        day = day_of(arguments.get(date_key))
+        title = arguments.get(title_key)
+        if not isinstance(title, str) or not title.strip():
+            raise commands.Unclear(commands.refusal_text("Which Booking? Give its title"))
+        at = arguments.get(time_key)
+        if at is not None and commands.clock_minutes(at) is None:
+            raise commands.Unclear(commands.refusal_text("That is not a time"))
+        same = [
+            booking for booking in list_bookings(day, member)
+            if commands.same_words(booking.title, title)
+            and (at is None or commands.clock_minutes(booking.time) == commands.clock_minutes(at))
+        ]
+        when = f" at {at}" if at else ""
+        if not same:
+            raise commands.Unclear(commands.refusal_text(
+                f"No Booking called '{title.strip()}' on {commands.day_text(day)}{when}"))
+        mine = [booking for booking in same if may_act(member, booking)]
+        if not mine:
+            raise commands.Unclear(commands.refusal_text(
+                "Only a member of that Booking or the one who made it can change it"))
+        if len(mine) > 1:
+            listed = "; ".join(
+                f"{booking.time} {commands.with_text(booking.members, booking.things)}, made by {booking.made_by}"
+                for booking in mine
+            )
+            raise commands.Unclear(commands.refusal_text(
+                f"More than one Booking is called '{title.strip()}' on {commands.day_text(day)}: {listed}. "
+                "Say which one, with its time"
+            ))
+        return mine[0]
+
+    def list_argument(arguments: dict, key: str) -> list[str]:
+        """A list of names. Empty entries mean nothing was given."""
+        value = arguments.get(key)
+        if value is None:
+            return []
+        if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+            raise commands.Unclear(commands.refusal_text(f"{key} must be a list of names"))
+        return [item.strip() for item in value if item.strip()]
+
+    def text_argument(arguments: dict, key: str) -> str | None:
+        """Text. An empty string means nothing was given."""
+        value = arguments.get(key)
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise commands.Unclear(commands.refusal_text(f"{key} must be text"))
+        return value.strip() or None
+
+    def edit_names(db, table: str, current: dict, adds: list[str], removes: list[str], kind: str) -> dict:
+        """The Members or Things after adding and removing names: {id: stored name}. Refuses what cannot be done."""
+        add_found, unknown = lookup(db, table, adds) if adds else ({}, None)
+        if unknown is not None:
+            raise commands.Unclear(commands.refusal_text(f"{unknown} is not on the list of {kind}"))
+        remove_found, unknown = lookup(db, table, removes) if removes else ({}, None)
+        if unknown is not None:
+            raise commands.Unclear(commands.refusal_text(f"{unknown} is not on the list of {kind}"))
+        if len(add_found) != len(adds):
+            raise commands.Unclear(commands.refusal_text(f"A {kind[:-1]} is named twice"))
+        for item_id, name in add_found.items():
+            if item_id in current:
+                raise commands.Unclear(commands.refusal_text(f"{name} is already in this Booking"))
+        for item_id, name in remove_found.items():
+            if item_id not in current:
+                raise commands.Unclear(commands.refusal_text(f"{name} is not in this Booking"))
+        after = {item_id: name for item_id, name in current.items() if item_id not in remove_found}
+        after.update(add_found)
+        return dict(sorted(after.items()))
+
+    def plan_move(booking: Booking, arguments: dict) -> tuple[dict, list]:
+        """What a move changes, as the booking routes take it, and each change as it was and as it will be.
+
+        Refuses, before any proposal, a move that changes nothing, ends after midnight, adds someone already in,
+        removes someone not in, leaves no Member, or names someone not on the list. Permissions and clashes are
+        checked again at confirm, by the booking routes themselves.
+        """
+        new_date = text_argument(arguments, "new_date")
+        new_time = text_argument(arguments, "new_time")
+        new_title = text_argument(arguments, "new_title")
+        duration = arguments.get("duration")
+        if duration in ("", None, []):
+            duration = None
+        changes: dict = {}
+        lines: list[tuple[str, str, str]] = []
+        if new_date is not None and new_date != booking.date:
+            changes["date"] = new_date
+            lines.append(("date", booking.date, new_date))
+        if new_time is not None:
+            minutes = commands.clock_minutes(new_time)
+            if minutes is None:
+                raise commands.Unclear(commands.refusal_text("That is not a time"))
+            new_time = f"{minutes // 60:02d}:{minutes % 60:02d}"
+            if new_time != booking.time:
+                changes["time"] = new_time
+                lines.append(("time", booking.time, new_time))
+        if new_title is not None and new_title != booking.title:
+            changes["title"] = new_title
+            lines.append(("title", booking.title, new_title))
+        if duration is not None and duration != booking.duration:
+            changes["duration"] = duration
+            lines.append(("duration", f"{booking.duration} min", f"{duration} min"))
+        with connect() as db:
+            members_now, things_now = attached(db, booking.id)
+            members_after = edit_names(db, MEMBERS, members_now, list_argument(arguments, "add_members"),
+                                       list_argument(arguments, "remove_members"), "Members")
+            if not members_after:
+                raise commands.Unclear(commands.refusal_text("A Booking needs at least one Member"))
+            if set(members_after) != set(members_now):
+                changes["members"] = list(members_after.values())
+                lines.append(("members", ", ".join(members_now.values()), ", ".join(members_after.values())))
+            things_after = edit_names(db, THINGS, things_now, list_argument(arguments, "add_things"),
+                                      list_argument(arguments, "remove_things"), "Things")
+            if set(things_after) != set(things_now):
+                changes["things"] = list(things_after.values())
+                lines.append(("things", ", ".join(things_now.values()) or "none",
+                              ", ".join(things_after.values()) or "none"))
+        if not changes:
+            raise commands.Unclear(commands.refusal_text("That changes nothing"))
+        try:
+            BookingChanges.model_validate(changes)
+            NewBooking.model_validate({
+                "date": changes.get("date", booking.date), "time": changes.get("time", booking.time),
+                "title": changes.get("title", booking.title), "duration": changes.get("duration", booking.duration),
+                "members": changes.get("members", booking.members), "things": changes.get("things", booking.things),
+            })
+        except ValidationError as error:
+            raise commands.Unclear(problems(error)) from None
+        return changes, lines
+
+    def handle_command(member: Member, name: str, arguments: dict, masked: commands.Masked) -> CommandAnswer:
+        arguments = commands.canonical_times(commands.restore_arguments(arguments, masked))  # real words go back here
+        if name == "cannot_help":
+            return CommandAnswer(answer=commands.CANNOT_HELP_TEXT, refused=True)
+        if name == "list_bookings":
+            day = day_of(arguments.get("date"))
+            return CommandAnswer(answer=commands.list_text(day, list_bookings(day, member)))
+        if name == "create_booking":
+            if not arguments.get("members"):  # nobody named: the Member typing books it for themselves
+                arguments = {**arguments, "members": [member.name]}
+            try:
+                booking = NewBooking.model_validate(arguments)
+            except ValidationError as error:
+                raise commands.Unclear(problems(error)) from None
+            with connect() as db:
+                member_ids, unknown = lookup(db, MEMBERS, booking.members)
+                if unknown is not None:
+                    raise commands.Unclear(commands.refusal_text(f"{unknown} is not on the list of Members"))
+                thing_ids, unknown = lookup(db, THINGS, booking.things)
+                if unknown is not None:
+                    raise commands.Unclear(commands.refusal_text(f"{unknown} is not on the list of Things"))
+            details = booking.model_dump()
+            details["members"] = list(member_ids.values())  # the names as stored, whatever case was typed
+            details["things"] = list(thing_ids.values())
+            return remember(member, "create", details, commands.understood_create(details))
+        if name == "move_booking":
+            current = target_booking(member, arguments, "current_date", "current_title", "current_time")
+            changes, lines = plan_move(current, arguments)
+            details = {"booking_id": current.id, "snapshot": snapshot_of(current), "changes": changes,
+                       "title": current.title, "date": current.date, "time": current.time}
+            understood = commands.understood_move(
+                {"title": current.title, "date": current.date, "time": current.time}, lines)
+            return remember(member, "move", details, understood)
+        if name == "cancel_booking":
+            current = target_booking(member, arguments, "date", "title", "time")
+            details = {"booking_id": current.id, "snapshot": snapshot_of(current), "title": current.title,
+                       "date": current.date, "time": current.time,
+                       "members": list(current.members), "things": list(current.things)}
+            return remember(member, "cancel", details, commands.understood_cancel(details))
+        raise commands.Unclear(commands.refusal_text("The agent picked something it cannot do"))
+
+    @app.post("/commands", response_model=CommandAnswer, responses={
+        401: {"description": "Not signed in."},
+        422: {"description": "The command is empty or longer than the limit."},
+        503: {"description": "The agent could not be reached, or the command could not be prepared. Nothing was sent."},
+    })
+    def command(body: CommandIn, member: Member = Depends(signed_in)) -> CommandAnswer | JSONResponse:
+        with connect() as db:
+            members = [(row["id"], row["name"]) for row in db.execute(f"SELECT id, name FROM {MEMBERS}").fetchall()]
+            things = [row["name"] for row in db.execute(f"SELECT name FROM {THINGS}").fetchall()]
+        try:
+            masked = commands.mask(body.text, members, things, me=(member.id, member.name))
+        except commands.MaskingFailed:
+            return unavailable("The command could not be prepared for the agent")
+        request = commands.request_body(command_model, masked.text, datetime.date.today(), masked.me)
+        try:
+            reply = call_router(request)
+        except Exception:  # any failure to get a reply is the same to the Member
+            reply = None
+        if tracer is not None:  # the masked request and the masked reply, and nothing else
+            tracer.record(input=request["messages"], output=reply, error=reply is None, model=command_model)
+        if reply is None:
+            return unavailable("The agent is not available right now")
+        try:
+            name, arguments = commands.parse_reply(reply)
+            return handle_command(member, name, arguments, masked)
+        except commands.Unclear as unclear:
+            return CommandAnswer(answer=unclear.message, refused=True)
+        except Exception:  # an odd reply must never be a server error; nothing has been written by now
+            return CommandAnswer(answer=commands.refusal_text("The agent's answer could not be used"), refused=True)
+
+    @app.post("/commands/{proposal_id}/confirm", response_model=CommandAnswer, responses={
+        401: {"description": "Not signed in."},
+        403: {"description": "Not a member of the booking and not the one who made it."},
+        404: {"description": "No such proposal, it has expired, or it was already used; or no such booking."},
+        409: {"description": "A shared member or thing is busy in an overlapping booking, or the booking changed since."},
+        422: {"description": "The booking as it would be is not valid, so nothing changed."},
+    })
+    def confirm_command(proposal_id: str, member: Member = Depends(signed_in)) -> CommandAnswer | JSONResponse:
+        held = take_proposal(proposal_id, member)
+        try:
+            if held.action == "create":
+                outcome = place_booking(member, NewBooking.model_validate(held.payload))
+            elif held.action == "move":
+                outcome = revise_booking(member, held.payload["booking_id"],
+                                         BookingChanges.model_validate(held.payload["changes"]),
+                                         expected=held.payload["snapshot"])
+            else:
+                cancel_for(member, held.payload["booking_id"], expected=held.payload["snapshot"])
+                outcome = None
+        except HTTPException as error:
+            return refused(error.status_code, error.detail)
+        if isinstance(outcome, JSONResponse):
+            return refused(outcome.status_code, refusal_reason(outcome))
+        if held.action == "cancel":
+            return CommandAnswer(answer=(f"Cancelled '{held.payload['title']}' on "
+                                         f"{commands.day_text(held.payload['date'])} at {held.payload['time']}."))
+        verb = "Booked" if held.action == "create" else "Changed"
+        return CommandAnswer(answer=f"{verb} '{outcome.title}' on {commands.day_text(outcome.date)} at {outcome.time}.")
+
+    @app.post("/commands/{proposal_id}/cancel", response_model=CommandAnswer, responses={
+        401: {"description": "Not signed in."},
+        404: {"description": "No such proposal, or it has expired."},
+    })
+    def cancel_command(proposal_id: str, member: Member = Depends(signed_in)) -> CommandAnswer:
+        take_proposal(proposal_id, member)
+        return CommandAnswer(answer=f"Cancelled. {commands.NOTHING_CHANGED}")
 
     # The week view: plain files from static/, served from this origin only, with the same strict policy as the
     # admin page. Every booking it shows comes from the routes above, signed in with the Member's cookie.
@@ -1065,6 +1442,17 @@ def booking_view(db, booking_id: int) -> Booking:
         id=row["id"], date=row["date"], time=row["time"], title=row["title"], duration=row["duration"],
         members=list(members.values()), things=list(things.values()), made_by=row["made_by"],
     )
+
+
+CHANGED_SINCE = "The Booking changed since you asked. Ask again"
+
+
+def snapshot_now(current, members: dict, things: dict) -> dict:
+    """A Booking as a command proposal remembers it: what a confirm must still find before it changes anything."""
+    return {
+        "date": current["date"], "time": current["time"], "title": current["title"],
+        "duration": current["duration"], "members": sorted(members.values()), "things": sorted(things.values()),
+    }
 
 
 def describe(title: str, date: str, time: str) -> str:

@@ -22,6 +22,7 @@ const state = {
   days: [],
   drafts: new Map(),  // booking id -> what was typed in its open edit form, kept across reloads
   newChoicesReady: false,
+  proposal: null,  // the id of a command change waiting for Confirm or Cancel
   ticket: 0,   // a newer week load makes older replies stale
   session: 0,  // a sign-in or sign-out makes every load still in flight stale
 };
@@ -131,6 +132,7 @@ function showSignIn(message) {
   $("new-booking").querySelector('[data-kind="things"]').replaceChildren();
   $("new-section").hidden = true;
   $("toggle-new").setAttribute("aria-expanded", "false");
+  clearCommand();
   $("sign-in").hidden = false;
   $("app").hidden = true;
   $("who-line").hidden = true;
@@ -146,6 +148,7 @@ function enterApp(name) {
   $("sign-in").hidden = true;
   $("app").hidden = false;
   say("");
+  clearCommand();
   loadWeek();
 }
 
@@ -671,6 +674,109 @@ newForm.addEventListener("submit", (event) => {
     renderNewBookingChoices(true);
     await loadWeek();
     newForm.querySelector(".form-message").textContent = `Booked '${body.title}'.`;
+  });
+});
+
+// The command box. A command gets either an answer, or a proposal that changes nothing until Confirm.
+const COMMAND_CONTROLS = ["command-send", "command-confirm", "command-cancel"];
+
+// Forgets the typed command, its reply and any proposal: used on sign-out and when another Member signs in.
+function clearCommand() {
+  state.proposal = null;
+  $("command-form").elements.text.value = "";
+  $("command-reply").textContent = "";
+  $("command-understood").textContent = "";
+  $("command-proposal").hidden = true;
+}
+
+function showCommandMessage(message) {
+  $("command-reply").textContent = message;
+}
+
+function showProposal(proposal) {
+  state.proposal = proposal.id;
+  $("command-reply").textContent = "";
+  $("command-understood").textContent = `${proposal.understood} Nothing changes until you confirm.`;
+  $("command-proposal").hidden = false;
+}
+
+// Every command control is off while one request is in flight, so nothing is sent twice.
+async function whileCommandBusy(action) {
+  const controls = COMMAND_CONTROLS.map((id) => $(id));
+  controls.forEach((control) => { control.disabled = true; });
+  try {
+    return await action();
+  } finally {
+    controls.forEach((control) => { control.disabled = false; });
+  }
+}
+
+$("command-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  whileCommandBusy(async () => {
+    const session = state.session;
+    // A new command replaces the old proposal, which then cannot be confirmed from this page.
+    state.proposal = null;
+    $("command-proposal").hidden = true;
+    const reply = await call("POST", "/commands", { text: form.elements.text.value });
+    if (session !== state.session) return;
+    if (reply.status === 401) {
+      showSignIn(SESSION_ENDED);
+      return;
+    }
+    if (!reply.ok) {
+      showCommandMessage(await reasonFrom(reply));
+      return;
+    }
+    const body = await reply.json();
+    if (!body.refused) form.elements.text.value = "";  // a refusal keeps what was typed, to be fixed and sent again
+    if (body.proposal) {
+      showProposal(body.proposal);
+      return;
+    }
+    state.proposal = null;
+    $("command-proposal").hidden = true;
+    showCommandMessage(body.answer);
+  });
+});
+
+$("command-confirm").addEventListener("click", () => {
+  const id = state.proposal;
+  if (!id) return;
+  whileCommandBusy(async () => {
+    const session = state.session;
+    const reply = await call("POST", `/commands/${encodeURIComponent(id)}/confirm`);
+    if (session !== state.session) return;
+    if (reply.status === 401) {
+      showSignIn(SESSION_ENDED);
+      return;
+    }
+    state.proposal = null;  // used, refused or expired: a proposal is only ever confirmed once
+    $("command-proposal").hidden = true;
+    if (!reply.ok) {
+      showCommandMessage(await reasonFrom(reply));
+      return;
+    }
+    showCommandMessage((await reply.json()).answer);
+    await loadWeek();
+  });
+});
+
+$("command-cancel").addEventListener("click", () => {
+  const id = state.proposal;
+  if (!id) return;
+  whileCommandBusy(async () => {
+    const session = state.session;
+    const reply = await call("POST", `/commands/${encodeURIComponent(id)}/cancel`);
+    if (session !== state.session) return;
+    if (reply.status === 401) {
+      showSignIn(SESSION_ENDED);
+      return;
+    }
+    state.proposal = null;
+    $("command-proposal").hidden = true;
+    showCommandMessage(reply.ok ? (await reply.json()).answer : await reasonFrom(reply));
   });
 });
 

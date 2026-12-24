@@ -244,3 +244,38 @@ legend {
 #new-booking .form-message {
   color: #1d1d1f;
 }
+
+/* The command box: a textarea that takes the full width, a reply that keeps its line breaks, and the two buttons
+   of a proposal side by side, wrapping on a phone. */
+#command-form textarea {
+  display: block;
+  width: 100%;
+  margin-top: 4px;
+  font: inherit;
+  padding: 8px;
+  border: 1px solid #c7c7cc;
+  border-radius: 8px;
+}
+
+#command-reply {
+  white-space: pre-line;
+  margin: 8px 0 0;
+}
+
+#command-proposal {
+  margin-top: 8px;
+  padding: 8px;
+  border-radius: 8px;
+  background: #f5f5f7;
+}
+
+#command-proposal p {
+  margin: 0 0 8px;
+}
+
+.command-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0;
+}
