@@ -96,12 +96,32 @@ class BookingsError(ValueError):
     """A booking call failed. run_tool turns the message into the tool's "Error: ..." result."""
 
 
-def rejection_reason(error: urllib.error.HTTPError) -> str:
+def reply_body(error: urllib.error.HTTPError):
+    """The JSON body of an error reply, or None when there isn't a readable one."""
     try:
-        problems = json.load(error)["detail"]
+        return json.loads(error.read())
+    except (ValueError, OSError, http.client.HTTPException):
+        return None
+
+
+def rejection_reason(error: urllib.error.HTTPError, body) -> str:
+    try:
+        problems = body["detail"]
         return "; ".join(f"{problem['loc'][-1]}: {problem['msg']}" for problem in problems)
-    except (ValueError, KeyError, IndexError, TypeError, OSError, http.client.HTTPException):
+    except (KeyError, IndexError, TypeError):
         return error.reason
+
+
+def clash_text(body) -> str | None:
+    """The 409 reply names the booking already there, so the model can tell the user what clashed."""
+    try:
+        clash = body["clashing_booking"]
+        return (
+            f"clashes with {clash['title']} at {clash['time']} for {clash['duration']} minutes "
+            f"(id {clash['id']}), so nothing was booked."
+        )
+    except (KeyError, TypeError):
+        return None
 
 
 def booking_failure(message: str, writing: bool) -> BookingsError:
@@ -123,7 +143,10 @@ def bookings_api(path: str, body: dict | None = None):
         with urllib.request.urlopen(request, timeout=BOOKINGS_TIMEOUT) as response:
             return json.load(response)
     except urllib.error.HTTPError as error:
-        reason = rejection_reason(error)
+        body = reply_body(error)
+        if error.code == 409 and (clash := clash_text(body)):
+            raise BookingsError(clash) from error  # refused, so nothing was saved; the model decides what next
+        reason = rejection_reason(error, body)
         if error.code < 500:  # refused, so nothing was saved
             raise BookingsError(f"the bookings service rejected the request ({error.code}): {reason}") from error
         raise booking_failure(f"the bookings service failed ({error.code}): {reason}", writing) from error
@@ -137,11 +160,17 @@ def bookings_api(path: str, body: dict | None = None):
         raise BookingsError(f"bad address for the bookings service: {base} ({error})") from error
 
 
-def add_calendar_event(date: str, time: str, title: str) -> str:
-    """Book through the backend, which validates the values."""
-    saved = bookings_api("/bookings", {"date": date, "time": time, "title": title})
+def add_booking(date: str, time: str, title: str, duration: int | None = None) -> str:
+    """Book through the backend, which validates the values. Without a duration it assumes 30 minutes."""
+    body = {"date": date, "time": time, "title": title}
+    if duration is not None:
+        body["duration"] = duration
+    saved = bookings_api("/bookings", body)
     try:
-        return f"Booked: {saved['date']} {saved['time']} {saved['title']} (id {saved['id']})"
+        return (
+            f"Booked: {saved['date']} {saved['time']} {saved['title']} "
+            f"({saved['duration']} minutes, id {saved['id']})"
+        )
     except (KeyError, TypeError) as error:
         raise booking_failure("the bookings service sent an unexpected reply", writing=True) from error
 
@@ -152,7 +181,7 @@ def list_bookings(date: str) -> str:
     try:
         if not isinstance(bookings, list):  # or an odd reply would read as an empty day
             raise TypeError("not a list")
-        entries = [f"{booking['time']} {booking['title']}" for booking in bookings]
+        entries = [f"{booking['time']} {booking['title']} ({booking['duration']} minutes)" for booking in bookings]
     except (KeyError, TypeError) as error:
         raise BookingsError("the bookings service sent an unexpected reply") from error
     if not entries:
@@ -180,14 +209,21 @@ TOOLS = {
             "required": ["expression"],
         },
     }),
-    "add_calendar_event": (add_calendar_event, {
-        "description": f"Book an event. {CONCRETE_DATE}",
+    "add_booking": (add_booking, {
+        "description": (
+            "Book a booking. Give the duration in minutes; 'all day' means time '00:00' and duration 1440. "
+            f"{CONCRETE_DATE}"
+        ),
         "parameters": {
             "type": "object",
             "properties": {
                 "date": DATE_PARAMETER,
                 "time": {"type": "string", "description": "24-hour HH:MM, e.g. '12:00'."},
                 "title": {"type": "string", "description": "Short title, e.g. 'Lunch with Stefan'."},
+                "duration": {
+                    "type": "integer",
+                    "description": "Length in minutes, e.g. 60 for an hour. Omit for 30 minutes.",
+                },
             },
             "required": ["date", "time", "title"],
         },

@@ -3,30 +3,68 @@ import socket
 
 import pytest
 
-from voice import run_tool
+from voice import TOOL_SCHEMAS, TOOLS, run_tool
 
 LUNCH = {"date": "2026-12-24", "time": "12:00", "title": "Lunch with Stefan"}
+LUNCH_SAVED = {"id": 7, "duration": 30, **LUNCH}
 
 
 def test_booking_posts_to_the_backend_and_reports_what_was_saved(backend):
-    backend.status, backend.reply = 201, {"id": 7, **LUNCH}
+    backend.status, backend.reply = 201, LUNCH_SAVED
 
-    result = run_tool("add_calendar_event", json.dumps(LUNCH))
+    result = run_tool("add_booking", json.dumps(LUNCH))
 
     assert backend.requests == [("POST", "/bookings", LUNCH)]
-    assert result == "Booked: 2026-12-24 12:00 Lunch with Stefan (id 7)"
+    assert result == "Booked: 2026-12-24 12:00 Lunch with Stefan (30 minutes, id 7)"
+
+
+def test_a_duration_in_minutes_is_sent_to_the_backend(backend):
+    backend.status, backend.reply = 201, {"id": 8, "duration": 60, **LUNCH}
+    arguments = json.dumps({**LUNCH, "duration": 60})
+
+    result = run_tool("add_booking", arguments)
+
+    assert backend.requests == [("POST", "/bookings", {**LUNCH, "duration": 60})]
+    assert result == "Booked: 2026-12-24 12:00 Lunch with Stefan (60 minutes, id 8)"
+
+
+def test_a_whole_day_is_booked_as_midnight_for_1440_minutes(backend):
+    whole_day = {"date": "2026-12-24", "time": "00:00", "title": "Travel to Paris", "duration": 1440}
+    backend.status, backend.reply = 201, {"id": 9, **whole_day}
+
+    result = run_tool("add_booking", json.dumps(whole_day))
+
+    assert backend.requests == [("POST", "/bookings", whole_day)]
+    assert result == "Booked: 2026-12-24 00:00 Travel to Paris (1440 minutes, id 9)"
+
+
+def test_the_tool_is_named_add_booking_and_the_old_name_is_gone(backend):
+    assert "add_booking" in TOOLS
+    assert "add_calendar_event" not in TOOLS
+
+    assert run_tool("add_calendar_event", json.dumps(LUNCH)) == "Error: unknown tool add_calendar_event"
+    assert backend.requests == []
+
+
+def test_the_tool_description_tells_the_model_about_duration_and_all_day():
+    (schema,) = [s["function"] for s in TOOL_SCHEMAS if s["function"]["name"] == "add_booking"]
+
+    assert "duration" in schema["parameters"]["properties"]
+    assert "duration" not in schema["parameters"]["required"]
+    assert "minutes" in schema["parameters"]["properties"]["duration"]["description"]
+    assert "all day" in schema["description"] and "00:00" in schema["description"] and "1440" in schema["description"]
 
 
 def test_listing_asks_the_backend_for_that_day_and_reads_the_bookings_in_order(backend):
     backend.reply = [
-        {"id": 2, "date": "2026-12-24", "time": "09:00", "title": "Standup"},
-        {"id": 1, **LUNCH},
+        {"id": 2, "date": "2026-12-24", "time": "09:00", "title": "Standup", "duration": 30},
+        {"id": 1, **LUNCH, "duration": 60},
     ]
 
     result = run_tool("list_bookings", '{"date": "2026-12-24"}')
 
     assert backend.requests == [("GET", "/bookings?date=2026-12-24", None)]
-    assert result == "Bookings on 2026-12-24: 09:00 Standup; 12:00 Lunch with Stefan"
+    assert result == "Bookings on 2026-12-24: 09:00 Standup (30 minutes); 12:00 Lunch with Stefan (60 minutes)"
 
 
 def test_listing_an_empty_day_says_so(backend):
@@ -35,7 +73,7 @@ def test_listing_an_empty_day_says_so(backend):
     assert run_tool("list_bookings", '{"date": "2026-12-25"}') == "No bookings on 2026-12-25."
 
 
-CALLS = [("add_calendar_event", json.dumps(LUNCH)), ("list_bookings", '{"date": "2026-12-24"}')]
+CALLS = [("add_booking", json.dumps(LUNCH)), ("list_bookings", '{"date": "2026-12-24"}')]
 
 
 @pytest.mark.parametrize("tool, arguments", CALLS)
@@ -46,6 +84,38 @@ def test_a_rejected_request_is_reported_with_the_backends_reason(backend, tool, 
     result = run_tool(tool, arguments)
 
     assert result == "Error: the bookings service rejected the request (422): time: String should match pattern"
+
+
+def test_a_booking_that_clashes_is_returned_as_text_naming_the_clashing_booking(backend):
+    backend.status = 409
+    backend.reply = {
+        "detail": "This overlaps an existing booking.",
+        "clashing_booking": {"id": 3, "time": "11:30", "duration": 60, "title": "Dentist"},
+    }
+
+    result = run_tool("add_booking", json.dumps(LUNCH))
+
+    assert result == "Error: clashes with Dentist at 11:30 for 60 minutes (id 3), so nothing was booked."
+
+
+def test_a_clash_is_not_retried(backend):
+    backend.status = 409
+    backend.reply = {
+        "detail": "This overlaps an existing booking.",
+        "clashing_booking": {"id": 3, "time": "11:30", "duration": 60, "title": "Dentist"},
+    }
+
+    run_tool("add_booking", json.dumps(LUNCH))
+
+    assert len(backend.requests) == 1
+
+
+def test_a_clash_reply_without_the_booking_is_still_an_error_text(backend):
+    backend.status, backend.reply = 409, {"detail": "overlap"}
+
+    result = run_tool("add_booking", json.dumps(LUNCH))
+
+    assert result.startswith("Error:") and "rejected the request (409)" in result
 
 
 @pytest.mark.parametrize("tool, arguments", CALLS)
@@ -120,4 +190,4 @@ def test_an_empty_address_setting_means_the_default(backend, monkeypatch):
 def test_an_unexpected_reply_is_an_error_not_a_crash(backend):
     backend.status, backend.reply = 201, {"something": "else"}
 
-    assert run_tool("add_calendar_event", json.dumps(LUNCH)).startswith("Error:")
+    assert run_tool("add_booking", json.dumps(LUNCH)).startswith("Error:")

@@ -102,8 +102,8 @@ The model can call four functions, defined in `voice.py` in the `TOOLS` table. E
 |---|---|
 | `get_current_time` | Current date and time. The model uses it to turn "Friday" into a real date. |
 | `calculate` | Arithmetic only, evaluated safely. |
-| `add_calendar_event` | Books through the bookings backend: `date`, `time`, `title`. "Book 3pm next Friday for a dentist visit." |
-| `list_bookings` | Reads one day's bookings from the backend: `date`. "What's on Friday?" |
+| `add_booking` | Books through the bookings backend: `date`, `time`, `title`, and an optional `duration` in minutes (30 unless said). "Book 3pm next Friday for an hour for a dentist visit." "Book the whole day" is `00:00` for 1440 minutes. |
+| `list_bookings` | Reads one day's bookings from the backend, with each duration: `date`. "What's on Friday?" |
 
 ### Booking needs the backend running
 
@@ -113,7 +113,7 @@ Bookings are stored by the server in [`../bookings-api`](../bookings-api/README.
 .venv/bin/uvicorn main:create_app --factory --host 127.0.0.1 --port 8000
 ```
 
-`BOOKINGS_API_URL` in `.env` points somewhere else if needed (default `http://127.0.0.1:8000`). If the backend is down or rejects a booking, the model is told why and says so; everything else keeps working.
+`BOOKINGS_API_URL` in `.env` points somewhere else if needed (default `http://127.0.0.1:8000`). If the backend is down or rejects a booking, the model is told why and says so; everything else keeps working. A booking that clashes with an existing one is refused and the model is told which booking it clashes with; the app never retries on its own.
 
 `calendar.md` is the old file-based calendar, kept as an example. Nothing writes to it now.
 
