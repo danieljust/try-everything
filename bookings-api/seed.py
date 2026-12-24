@@ -1,12 +1,15 @@
 """Fill a running bookings backend with fake bookings, over HTTP.
 
-Usage: python3 seed.py [BASE_URL]   (default http://127.0.0.1:8000)
+Usage: python3 seed.py [--member NAME] [--pin PIN] [BASE_URL]
+       (defaults: Alice, 1234, http://127.0.0.1:8000)
 
-Standard library only. Creates bookings on days relative to today. A 409 means the
-booking already clashes with one there, so it is reported and skipped. Nothing is deleted.
-Exits 1 if the backend cannot be reached or any booking fails for another reason.
+Standard library only. Signs in first with the Member and PIN, then books with the token it gets.
+Creates bookings on days relative to today. A 409 means the booking already clashes with one there,
+so it is reported and skipped. Nothing is deleted. The PIN and token are never printed.
+Exits 1 if the sign-in fails, the backend cannot be reached or any booking fails for another reason.
 """
 
+import argparse
 import datetime
 import json
 import socket
@@ -16,6 +19,8 @@ import urllib.parse
 import urllib.request
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8000"
+DEFAULT_MEMBER = "Alice"
+DEFAULT_PIN = "1234"  # the local-development default the backend gives its start Members
 TIMEOUT_SECONDS = 5
 
 # (days from today, time, duration in minutes, title, members, things).
@@ -46,12 +51,12 @@ def normalise(base_url):
     return base_url.strip().rstrip("/")
 
 
-def post_booking(base_url, date, time, duration, title, members, things):
-    body = json.dumps({
-        "date": date, "time": time, "duration": duration, "title": title, "members": members, "things": things,
-    }).encode()
+def post_json(base_url, path, body, token=None):
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
     request = urllib.request.Request(
-        f"{base_url}/bookings", data=body, headers={"Content-Type": "application/json"}, method="POST"
+        f"{base_url}{path}", data=json.dumps(body).encode(), headers=headers, method="POST"
     )
     try:
         with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
@@ -62,6 +67,28 @@ def post_booking(base_url, date, time, duration, title, members, things):
         raise Unreachable(str(getattr(error, "reason", error))) from None
 
 
+def sign_in(base_url, member, pin):
+    """The token for this Member. The PIN and token are never printed."""
+    try:
+        status, payload = post_json(base_url, "/login", {"member": member, "pin": pin})
+    except Unreachable as error:
+        sys.exit(f"seed: cannot reach the backend at {base_url} ({error}); is it running?")
+    if status == 401:
+        sys.exit(f"seed: could not sign in as {member}: wrong member or PIN")
+    if status == 429:
+        sys.exit(f"seed: too many wrong PINs for {member}; wait five minutes and try again")
+    token = payload.get("token") if isinstance(payload, dict) else None
+    if status != 200 or not token:
+        sys.exit(f"seed: sign-in as {member} failed ({status})")
+    return token
+
+
+def post_booking(base_url, token, date, time, duration, title, members, things):
+    return post_json(base_url, "/bookings", {
+        "date": date, "time": time, "duration": duration, "title": title, "members": members, "things": things,
+    }, token)
+
+
 def describe_clash(payload):
     try:
         clash = json.loads(payload)["clashing_booking"]
@@ -70,15 +97,16 @@ def describe_clash(payload):
     return f"{clash['time']} ({clash['duration']} min) {clash['title']} (id {clash['id']})"
 
 
-def main(base_url):
+def main(base_url, member=DEFAULT_MEMBER, pin=DEFAULT_PIN):
     base_url = normalise(base_url)
+    token = sign_in(base_url, member, pin)
     today = datetime.date.today()
     failures = 0
     for days, time, duration, title, members, things in SAMPLES:
         date = (today + datetime.timedelta(days=days)).isoformat()
         label = f"{date} {time} ({duration} min) {title}"
         try:
-            status, payload = post_booking(base_url, date, time, duration, title, members, things)
+            status, payload = post_booking(base_url, token, date, time, duration, title, members, things)
         except Unreachable as error:
             sys.exit(f"seed: cannot reach the backend at {base_url} ({error}); is it running?")
         if status == 201:
@@ -93,4 +121,9 @@ def main(base_url):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1] if len(sys.argv) > 1 else DEFAULT_BASE_URL)
+    parser = argparse.ArgumentParser(description="Fill a running bookings backend with fake bookings.")
+    parser.add_argument("base_url", nargs="?", default=DEFAULT_BASE_URL)
+    parser.add_argument("--member", default=DEFAULT_MEMBER, help="the Member to sign in as (default Alice)")
+    parser.add_argument("--pin", default=DEFAULT_PIN, help="that Member's PIN (default 1234)")
+    arguments = parser.parse_args()
+    main(arguments.base_url, arguments.member, arguments.pin)

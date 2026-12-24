@@ -15,7 +15,7 @@ DEV_SERVER = "http://localhost:5173"
 STRANGER = "http://evil.example"
 PREFLIGHT = {"Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": "content-type"}
 LUNCH = {"date": "2026-12-24", "time": "12:00", "title": "Lunch with Stefan", "members": ["Alice"]}
-LUNCH_RECORD = {**LUNCH, "duration": 30, "things": []}
+LUNCH_RECORD = {**LUNCH, "duration": 30, "things": [], "made_by": "Alice"}
 
 
 def booking(time, duration, title="Booking", date="2026-12-24", members=("Alice",), things=()):
@@ -86,6 +86,7 @@ def test_two_bookings_at_the_same_date_and_time_clash(client):
     assert second.status_code == 409
     assert second.json()["clashing_booking"] == {
         "id": 1, "time": "12:00", "duration": 30, "title": "Lunch with Stefan", "members": ["Alice"], "things": [],
+        "made_by": "Alice",
     }
     assert second.json()["busy"] == ["Alice"]
     assert len(client.get("/bookings", params={"date": "2026-12-24"}).json()) == 1
@@ -163,15 +164,17 @@ def test_cors_origins_setting_replaces_the_default(tmp_path, monkeypatch):
         assert allow_origin(client.get("/bookings", params=params, headers={"Origin": DEV_SERVER})) is None
 
 
-def test_the_bookings_db_setting_picks_the_file_and_bookings_survive_a_restart(tmp_path, monkeypatch):
+def test_the_bookings_db_setting_picks_the_file_and_bookings_survive_a_restart(tmp_path, monkeypatch, sign_in):
     configured = tmp_path / "new-folder" / "mine.db"  # neither folder nor file exist yet
     monkeypatch.setenv("BOOKINGS_DB", str(configured))
 
     with TestClient(create_app()) as first:
+        sign_in(first)
         assert first.post("/bookings", json=LUNCH).status_code == 201
     assert configured.exists()
 
     with TestClient(create_app()) as restarted:
+        sign_in(restarted)
         listed = restarted.get("/bookings", params={"date": "2026-12-24"}).json()
     assert [b["title"] for b in listed] == ["Lunch with Stefan"]
 
@@ -185,17 +188,18 @@ def test_a_title_with_a_broken_unicode_character_is_rejected_not_a_crash(client)
     assert "title" in str(response.json()["detail"])
 
 
-def test_the_tests_never_touch_the_default_database(client):
+def test_the_tests_never_touch_the_default_database(sign_in):
     default = PROJECT / "data" / "bookings.db"
     before = default.stat().st_mtime_ns if default.exists() else None
 
     with TestClient(create_app()) as unconfigured:
+        sign_in(unconfigured)
         assert unconfigured.post("/bookings", json=LUNCH).status_code == 201
 
     assert (default.stat().st_mtime_ns if default.exists() else None) == before
 
 
-def test_without_a_setting_the_database_is_in_a_data_folder_beside_the_server(tmp_path, monkeypatch):
+def test_without_a_setting_the_database_is_in_a_data_folder_beside_the_server(tmp_path, monkeypatch, sign_in):
     # Load a copy of the server from a scratch folder, so "beside the server" is that folder.
     shutil.copy(PROJECT / "main.py", tmp_path / "main_copy.py")
     spec = importlib.util.spec_from_file_location("main_copy", tmp_path / "main_copy.py")
@@ -204,6 +208,7 @@ def test_without_a_setting_the_database_is_in_a_data_folder_beside_the_server(tm
     monkeypatch.delenv("BOOKINGS_DB")
 
     with TestClient(server.create_app()) as client:
+        sign_in(client)
         assert client.post("/bookings", json=LUNCH).status_code == 201
 
     assert (tmp_path / "data" / "bookings.db").exists()
@@ -285,7 +290,7 @@ def test_a_booking_that_starts_at_the_same_time_as_another_clashes(client):
 
     assert response.status_code == 409
     assert response.json()["clashing_booking"] == {
-        "id": 1, "time": "10:00", "duration": 60, "title": "Dentist", "members": ["Alice"], "things": [],
+        "id": 1, "time": "10:00", "duration": 60, "title": "Dentist", "members": ["Alice"], "things": [], "made_by": "Alice",
     }
 
 
@@ -314,7 +319,7 @@ def test_a_booking_that_overlaps_by_one_minute_clashes(client):
 
     assert response.status_code == 409
     assert response.json()["clashing_booking"] == {
-        "id": 1, "time": "10:00", "duration": 30, "title": "Standup", "members": ["Alice"], "things": [],
+        "id": 1, "time": "10:00", "duration": 30, "title": "Standup", "members": ["Alice"], "things": [], "made_by": "Alice",
     }
 
 
@@ -355,10 +360,17 @@ def test_the_openapi_schema_describes_the_create_responses(client):
     assert "409" in operation["responses"]
 
 
-def test_concurrent_identical_requests_create_exactly_one_booking(tmp_path):
+def test_the_openapi_schema_says_listing_needs_a_sign_in(client):
+    schema = client.get("/openapi.json").json()
+
+    assert "401" in schema["paths"]["/bookings"]["get"]["responses"]
+
+
+def test_concurrent_identical_requests_create_exactly_one_booking(tmp_path, sign_in):
     """Without an immediate transaction, a dozen parallel requests all pass the overlap check."""
     for round_number in range(3):
         with TestClient(create_app(db_path=tmp_path / f"race{round_number}.db")) as client:
+            sign_in(client)
             barrier = threading.Barrier(12)
             statuses = []
             lock = threading.Lock()
@@ -454,6 +466,7 @@ def test_a_shared_member_in_an_overlapping_booking_clashes_and_names_them(client
     assert response.json()["busy"] == ["Bob"]
     assert response.json()["clashing_booking"] == {
         "id": 1, "time": "12:00", "duration": 30, "title": "Walk", "members": ["Alice", "Bob"], "things": ["car"],
+        "made_by": "Alice",
     }
 
 
@@ -516,7 +529,7 @@ def test_a_clash_is_found_behind_an_unrelated_overlapping_booking(client):
     assert response.json()["clashing_booking"]["title"] == "Bob's hour"
 
 
-def test_a_member_and_a_thing_added_straight_to_the_database_can_be_booked(tmp_path):
+def test_a_member_and_a_thing_added_straight_to_the_database_can_be_booked(tmp_path, sign_in):
     db = tmp_path / "added.db"
     with TestClient(create_app(db_path=db)):
         pass
@@ -525,6 +538,7 @@ def test_a_member_and_a_thing_added_straight_to_the_database_can_be_booked(tmp_p
         conn.execute(f"INSERT INTO {THINGS} (name) VALUES ('bike')")
 
     with TestClient(create_app(db_path=db)) as client:
+        sign_in(client)
         response = client.post("/bookings", json={**LUNCH, "members": ["carol"], "things": ["BIKE"]})
 
     assert response.status_code == 201
@@ -532,7 +546,7 @@ def test_a_member_and_a_thing_added_straight_to_the_database_can_be_booked(tmp_p
     assert response.json()["things"] == ["bike"]
 
 
-def test_a_name_removed_or_renamed_by_hand_stays_so_after_a_restart(tmp_path):
+def test_a_name_removed_or_renamed_by_hand_stays_so_after_a_restart(tmp_path, sign_in):
     db = tmp_path / "edited.db"
     with TestClient(create_app(db_path=db)):
         pass
@@ -541,20 +555,69 @@ def test_a_name_removed_or_renamed_by_hand_stays_so_after_a_restart(tmp_path):
         conn.execute(f"DELETE FROM {THINGS} WHERE name = 'car'")
 
     with TestClient(create_app(db_path=db)) as restarted:
+        sign_in(restarted)
         assert restarted.post("/bookings", json={**LUNCH, "members": ["Bob"]}).status_code == 422
         assert restarted.post("/bookings", json={**LUNCH, "members": ["Robert"]}).status_code == 201
         later = {**LUNCH, "date": "2026-12-25", "members": ["Alice"], "things": ["car"]}
         assert restarted.post("/bookings", json=later).status_code == 422
 
 
-def test_the_start_members_and_things_survive_starting_again_on_the_same_database(tmp_path):
+def test_the_start_members_and_things_survive_starting_again_on_the_same_database(tmp_path, sign_in):
     db = tmp_path / "start.db"
     with TestClient(create_app(db_path=db)):
         pass
 
     with TestClient(create_app(db_path=db)) as restarted:
+        sign_in(restarted)
         response = restarted.post("/bookings", json={**LUNCH, "members": ["bob"], "things": ["ps5"]})
 
     assert response.status_code == 201
     assert response.json()["members"] == ["Bob"]
     assert response.json()["things"] == ["PS5"]
+
+
+# Who made a Booking: the signed-in Member, who may book for others.
+
+
+def test_a_booking_records_and_returns_who_made_it(client):
+    response = client.post("/bookings", json=booking("12:00", 30, "Walk", members=["Bob"]))
+
+    assert response.status_code == 201
+    assert response.json()["made_by"] == "Alice"
+    assert response.json()["members"] == ["Bob"]
+
+
+def test_a_member_may_book_for_another_member_without_being_in_the_booking(tmp_path, sign_in):
+    with TestClient(create_app(db_path=tmp_path / "b.db")) as client:
+        sign_in(client, member="Alice")
+        response = client.post("/bookings", json=booking("12:00", 30, "Dentist", members=["Bob"]))
+
+    assert response.status_code == 201
+    assert response.json()["made_by"] == "Alice"
+    assert response.json()["members"] == ["Bob"]
+
+
+def test_who_made_a_booking_is_listed_and_given_in_a_clash(tmp_path, sign_in):
+    with TestClient(create_app(db_path=tmp_path / "b.db")) as client:
+        sign_in(client, member="Bob")
+        client.post("/bookings", json=booking("12:00", 60, "Bob's walk", members=["Bob"]))
+        sign_in(client, member="Alice")
+        clash = client.post("/bookings", json=booking("12:30", 30, "Alice's drop-in", members=["Bob"]))
+        listed = client.get("/bookings", params={"date": "2026-12-24"}).json()
+
+    assert clash.status_code == 409
+    assert clash.json()["clashing_booking"]["made_by"] == "Bob"
+    assert [b["made_by"] for b in listed] == ["Bob"]
+
+
+def test_who_made_a_booking_survives_a_restart(tmp_path, sign_in):
+    db = tmp_path / "b.db"
+    with TestClient(create_app(db_path=db)) as first:
+        sign_in(first, member="Bob")
+        first.post("/bookings", json=booking("12:00", 30, "Walk", members=["Alice"]))
+
+    with TestClient(create_app(db_path=db)) as restarted:
+        sign_in(restarted, member="Alice")
+        listed = restarted.get("/bookings", params={"date": "2026-12-24"}).json()
+
+    assert [(b["made_by"], b["members"]) for b in listed] == [("Bob", ["Alice"])]

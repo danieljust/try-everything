@@ -1,6 +1,6 @@
 # bookings-api
 
-A small REST server that stores bookings in SQLite. It does two things: create a booking, and list the bookings of one day. Each booking is for one or more Members and may use Things. A web UI or an AI client (such as the voice app in `../voice-try`) calls it over HTTP.
+A small REST server that stores bookings in SQLite. It does two things: create a booking, and list the bookings of one day. Each booking is for one or more Members and may use Things. A web UI or an AI client (such as the voice app in `../voice-try`) calls it over HTTP. Each Member signs in with a PIN, and every booking records who made it.
 
 Only this server touches the database. Clients go through the API. The server needs no model, no provider keys and no internet.
 
@@ -25,7 +25,11 @@ python3 -m venv .venv
 
 **Upgrading from the version without members and things:** delete `data/bookings.db` by hand as well. Bookings made before members existed have no members, so they cannot clash with anything.
 
-It listens on `127.0.0.1:8000`, so only this machine can reach it. There is no login in this version. Interactive API docs are at http://127.0.0.1:8000/docs.
+**Upgrading from the version without sign-in:** delete `data/bookings.db` by hand as well. The new tables hold PINs and sessions, and bookings now record who made them. There is no migration, so existing bookings are lost. A new file is created on start.
+
+It listens on `127.0.0.1:8000`, so only this machine can reach it. Interactive API docs are at http://127.0.0.1:8000/docs.
+
+**Local development only:** the start Members, `Alice` and `Bob`, have the PIN `1234` until a PIN is set for them. That default is for local development and must not be used anywhere else.
 
 ## Test
 
@@ -37,10 +41,45 @@ Tests go through the HTTP API with a temporary database. They never touch `data/
 
 ## API
 
-### `POST /bookings`
+Every route below except `POST /login` needs a sign-in. Without one the answer is `401`.
+
+### Sign in
 
 ```bash
-curl -s -X POST http://127.0.0.1:8000/bookings \
+# Run these from this folder. The cookie jar .cookies.txt is git-ignored.
+curl -s -c .cookies.txt -X POST http://127.0.0.1:8000/login \
+  -H "Content-Type: application/json" \
+  -d '{"member": "Alice", "pin": "1234"}'
+```
+
+Returns `200` with the Member and a token, and sets the same token as a session cookie:
+
+```json
+{"member": "Alice", "token": "b7Qz..."}
+```
+
+A `PIN` is 4 to 8 digits. A wrong member and a wrong PIN both return `401` with the same message. After 5 wrong PINs for one Member within 5 minutes, that Member gets `429` for 5 minutes, even with the right PIN. Tries that are being checked at the same moment count toward the 5, so parallel guesses cannot get past the limit. A right PIN clears the count, but never ends a lock that is already set. Member names are matched regardless of case, so `aLiCe` shares `Alice`'s count. The locks are kept in memory, so a restart clears them.
+
+Later requests send the cookie jar, as the examples below do (`-b .cookies.txt`). Or send the token from the reply as a Bearer header, by copying it into `TOKEN` first:
+
+```bash
+curl -s -b .cookies.txt "http://127.0.0.1:8000/me"
+# or, with the token copied from the sign-in reply:
+TOKEN=b7Qz...
+curl -s -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8000/me"
+```
+
+- `GET /me` returns `{"member": "Alice"}` for the signed-in Member.
+- `POST /logout` ends that session and returns `204`. It works without a sign-in too.
+
+A session lasts until `POST /logout`. Tokens are random, and the database holds only their hashes, so a session survives a restart of the server. PINs are stored as salted `scrypt` hashes. Only the hashes are kept.
+
+### `POST /bookings`
+
+The signed-in Member makes the booking, and it is recorded as `made_by`. That Member may book for anyone, and does not need to be in the booking.
+
+```bash
+curl -s -b .cookies.txt -X POST http://127.0.0.1:8000/bookings \
   -H "Content-Type: application/json" \
   -d '{"date": "2026-12-24", "time": "12:00", "title": "Lunch with Stefan", "duration": 90, "members": ["Alice", "Bob"], "things": ["car"]}'
 ```
@@ -48,7 +87,7 @@ curl -s -X POST http://127.0.0.1:8000/bookings \
 Returns `201`:
 
 ```json
-{"id": 1, "date": "2026-12-24", "time": "12:00", "title": "Lunch with Stefan", "duration": 90, "members": ["Alice", "Bob"], "things": ["car"]}
+{"id": 1, "date": "2026-12-24", "time": "12:00", "title": "Lunch with Stefan", "duration": 90, "members": ["Alice", "Bob"], "things": ["car"], "made_by": "Alice"}
 ```
 
 | Field | Rule |
@@ -75,7 +114,7 @@ A booking lasts `duration` minutes from its `time`. Omit `duration` for 30 minut
 A booking must end by midnight of its own day. Bookings never cross midnight:
 
 ```bash
-curl -s -X POST http://127.0.0.1:8000/bookings \
+curl -s -b .cookies.txt -X POST http://127.0.0.1:8000/bookings \
   -H "Content-Type: application/json" \
   -d '{"date": "2026-12-24", "time": "13:00", "title": "Late dinner", "duration": 1440, "members": ["Alice"]}'
 ```
@@ -89,7 +128,7 @@ Returns `422`:
 A whole-day booking is `time` `00:00` with `duration` `1440`, which is accepted:
 
 ```bash
-curl -s -X POST http://127.0.0.1:8000/bookings \
+curl -s -b .cookies.txt -X POST http://127.0.0.1:8000/bookings \
   -H "Content-Type: application/json" \
   -d '{"date": "2026-12-31", "time": "00:00", "title": "Trip to Lisbon", "duration": 1440, "members": ["Alice", "Bob"]}'
 ```
@@ -97,7 +136,7 @@ curl -s -X POST http://127.0.0.1:8000/bookings \
 Returns `201`:
 
 ```json
-{"id": 2, "date": "2026-12-31", "time": "00:00", "title": "Trip to Lisbon", "duration": 1440, "members": ["Alice", "Bob"], "things": []}
+{"id": 2, "date": "2026-12-31", "time": "00:00", "title": "Trip to Lisbon", "duration": 1440, "members": ["Alice", "Bob"], "things": [], "made_by": "Alice"}
 ```
 
 ### Overlaps
@@ -105,7 +144,7 @@ Returns `201`:
 Bookings on the same day clash only when they overlap in time and share a Member or a Thing. A booking occupies its start up to, but not including, its end, so one may start exactly when another ends. Different Members can be busy at the same time, but a Thing cannot be in two overlapping bookings. A booking that clashes returns `409` and nothing is stored. The body names the clashing booking, and `busy` lists the shared Members and Things. Using the lunch booking from above (`12:00`, 90 minutes, Alice and Bob, the car), Alice booking a coffee at `12:30`:
 
 ```bash
-curl -s -X POST http://127.0.0.1:8000/bookings \
+curl -s -b .cookies.txt -X POST http://127.0.0.1:8000/bookings \
   -H "Content-Type: application/json" \
   -d '{"date": "2026-12-24", "time": "12:30", "title": "Coffee", "members": ["Alice"]}'
 ```
@@ -113,29 +152,32 @@ curl -s -X POST http://127.0.0.1:8000/bookings \
 Returns `409`:
 
 ```json
-{"detail": "A member or thing you asked for is busy in an overlapping booking.", "clashing_booking": {"id": 1, "time": "12:00", "duration": 90, "title": "Lunch with Stefan", "members": ["Alice", "Bob"], "things": ["car"]}, "busy": ["Alice"]}
+{"detail": "A member or thing you asked for is busy in an overlapping booking.", "clashing_booking": {"id": 1, "time": "12:00", "duration": 90, "title": "Lunch with Stefan", "members": ["Alice", "Bob"], "things": ["car"], "made_by": "Alice"}, "busy": ["Alice"]}
 ```
 
-Overlaps are checked on the same day only. There are no users or calendars yet.
+Overlaps are checked on the same day only.
 
 ### `GET /bookings?date=YYYY-MM-DD`
 
 ```bash
-curl -s "http://127.0.0.1:8000/bookings?date=2026-12-24"
+curl -s -b .cookies.txt "http://127.0.0.1:8000/bookings?date=2026-12-24"
 ```
 
-Returns `200` and a JSON list of that day's bookings, each with its `duration`, `members` and `things`, sorted by time. A day with no bookings returns `[]`. A missing or invalid `date` returns `422`.
+Returns `200` and a JSON list of that day's bookings, each with its `duration`, `members`, `things` and `made_by`, sorted by time. A day with no bookings returns `[]`. A missing or invalid `date` returns `422`, and no sign-in returns `401`.
 
 Dates and times are plain local values: no timezone. Callers turn "next Friday" into a real date before calling.
 
 ## Seed script
 
-`seed.py` fills a running server with about 10 fake bookings, on days relative to today, including one whole-day booking. It uses only the Python standard library and talks to the server over HTTP:
+`seed.py` fills a running server with about 10 fake bookings, on days relative to today, including one whole-day booking. It uses only the Python standard library and talks to the server over HTTP. It signs in first, as `Alice` with PIN `1234` unless `--member` and `--pin` say otherwise:
 
 ```bash
-python3 seed.py                       # the server at http://127.0.0.1:8000
-python3 seed.py http://127.0.0.1:8001 # or another address
+python3 seed.py                                  # the server at http://127.0.0.1:8000
+python3 seed.py http://127.0.0.1:8001            # or another address
+python3 seed.py --member Bob --pin 4321          # sign in as another Member
 ```
+
+A wrong member or PIN stops the script before anything is booked.
 
 A booking that already clashes with one is reported as `already there` and the script carries on. The script deletes nothing. To start again with an empty database, stop the server and delete the database file by hand.
 
@@ -146,8 +188,8 @@ Set these as environment variables before starting the server.
 | Variable | Default | Meaning |
 |---|---|---|
 | `BOOKINGS_DB` | `data/bookings.db` in this folder (git-ignored) | The SQLite file. The folder and the table are created on first start. |
-| `CORS_ORIGINS` | `http://localhost:5173` | Comma-separated browser origins allowed to call the API. Others get no CORS headers. |
+| `CORS_ORIGINS` | `http://localhost:5173` | Comma-separated browser origins allowed to call the API, with credentials (the session cookie and the `Authorization` header). Others get no CORS headers. |
 
 ## Not included
 
-Edit, delete, fetch one booking, a health check, authentication, timezones, bookings that cross midnight, overlap checks across days, and users or calendars. There is no way yet to add, rename or remove Members and Things.
+Edit, delete, fetch one booking, a health check, timezones, bookings that cross midnight, overlap checks across days, and calendars. There is no way yet to add, rename or remove Members and Things, or to set a PIN other than by hand. A session has no expiry other than logout.
