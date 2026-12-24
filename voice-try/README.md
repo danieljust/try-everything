@@ -117,6 +117,8 @@ Bookings are stored by the server in [`../bookings-api`](../bookings-api/README.
 
 `BOOKINGS_MEMBER` in `.env` is the Member every booking from this app is made for. It must be a Member the backend knows: `Alice` or `Bob` to start with. Unset or empty, it means `Alice`.
 
+`BOOKINGS_PIN` in `.env` is that Member's PIN, 4 to 8 digits. Unset or empty, it means `1234`, the local-development default the backend gives its start Members. The app signs in as that Member when it first needs to, keeps the token in memory, and signs in again once if the backend refuses the token. A wrong PIN is reported to the model as an error, and the app does not retry the sign-in in a loop. Five wrong PINs lock the Member in the backend for five minutes. The PIN and the token are never printed or traced.
+
 `calendar.md` is the old file-based calendar, kept as an example. Nothing writes to it now.
 
 ### Tests

@@ -44,7 +44,9 @@ KOKORO_VOICES = Path(__file__).parent / "models" / "voices-v1.0.bin"
 VOICE = "af_heart"
 DEFAULT_BOOKINGS_API_URL = "http://127.0.0.1:8000"  # override with BOOKINGS_API_URL
 DEFAULT_BOOKINGS_MEMBER = "Alice"  # override with BOOKINGS_MEMBER: the member every booking from this app is for
+DEFAULT_BOOKINGS_PIN = "1234"  # override with BOOKINGS_PIN: that member's PIN, for signing in to the backend
 BOOKINGS_TIMEOUT = 10  # seconds
+BOOKINGS_TOKENS: dict = {}  # (backend address, member) -> token. In memory only: a restart signs in again.
 SYSTEM_PROMPT = (
     "Your answers are read aloud by a text-to-speech voice. Reply in a few short "
     "spoken sentences, in plain text with no markdown, lists, code or emoji. "
@@ -97,6 +99,10 @@ class BookingsError(ValueError):
     """A booking call failed. run_tool turns the message into the tool's "Error: ..." result."""
 
 
+class SignedOut(BookingsError):
+    """The backend refused the token with a 401. It saved nothing, so the call may be made again once."""
+
+
 def reply_body(error: urllib.error.HTTPError):
     """The JSON body of an error reply, or None when there isn't a readable one."""
     try:
@@ -131,24 +137,68 @@ def booking_failure(message: str, writing: bool) -> BookingsError:
     return BookingsError(f"{message}; {UNSURE}" if writing else message)
 
 
-def bookings_api(path: str, body: dict | None = None):
-    """Call the bookings backend: POST when there is a body, GET otherwise."""
-    base = os.environ.get("BOOKINGS_API_URL") or DEFAULT_BOOKINGS_API_URL
-    base = base.rstrip("/")
+def bookings_base() -> str:
+    return (os.environ.get("BOOKINGS_API_URL") or DEFAULT_BOOKINGS_API_URL).rstrip("/")
+
+
+def bookings_pin() -> str:
+    """The PIN for BOOKINGS_MEMBER: BOOKINGS_PIN from the settings, or 1234 when it is empty."""
+    return (os.environ.get("BOOKINGS_PIN") or "").strip() or DEFAULT_BOOKINGS_PIN
+
+
+def sign_in(base: str, member: str) -> str:
+    """Sign in as the member with the PIN from the settings, and keep the token. The PIN is never reported."""
+    body = {"member": member, "pin": bookings_pin()}
+    try:
+        request = urllib.request.Request(
+            base + "/login", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"}
+        )
+        with urllib.request.urlopen(request, timeout=BOOKINGS_TIMEOUT) as response:
+            reply = json.load(response)
+    except urllib.error.HTTPError as error:
+        if error.code == 401:
+            raise BookingsError(
+                f"the bookings service refused the sign-in as {member}: wrong member or PIN. "
+                "Check BOOKINGS_MEMBER and BOOKINGS_PIN in .env."
+            ) from error
+        if error.code == 429:
+            raise BookingsError(
+                f"too many wrong PINs for {member}, so the bookings service is not accepting sign-in for a few "
+                "minutes. Wait before trying again."
+            ) from error
+        reason = rejection_reason(error, reply_body(error))
+        raise BookingsError(f"the bookings service could not sign in as {member} ({error.code}): {reason}") from error
+    except (OSError, http.client.HTTPException) as error:
+        raise BookingsError(f"can't reach the bookings service at {base} ({error})") from error
+    except (json.JSONDecodeError, UnicodeDecodeError) as error:
+        raise BookingsError(f"the bookings service at {base} sent a sign-in reply that isn't JSON") from error
+    except ValueError as error:  # a badly written address, so nothing was sent
+        raise BookingsError(f"bad address for the bookings service: {base} ({error})") from error
+    token = reply.get("token") if isinstance(reply, dict) else None
+    if not isinstance(token, str) or not token:
+        raise BookingsError("the bookings service sent a sign-in reply without a token")
+    BOOKINGS_TOKENS[(base, member)] = token
+    return token
+
+
+def send(base: str, path: str, body: dict | None, token: str):
+    """One call to the bookings backend with the token: POST when there is a body, GET otherwise."""
     writing = body is not None
     try:
         request = urllib.request.Request(
             base + path,
             data=json.dumps(body).encode() if writing else None,
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
         )
         with urllib.request.urlopen(request, timeout=BOOKINGS_TIMEOUT) as response:
             return json.load(response)
     except urllib.error.HTTPError as error:
-        body = reply_body(error)
-        if error.code == 409 and (clash := clash_text(body)):
+        if error.code == 401:
+            raise SignedOut("the bookings service did not accept the sign-in (401)") from error
+        reply = reply_body(error)
+        if error.code == 409 and (clash := clash_text(reply)):
             raise BookingsError(clash) from error  # refused, so nothing was saved; the model decides what next
-        reason = rejection_reason(error, body)
+        reason = rejection_reason(error, reply)
         if error.code < 500:  # refused, so nothing was saved
             raise BookingsError(f"the bookings service rejected the request ({error.code}): {reason}") from error
         raise booking_failure(f"the bookings service failed ({error.code}): {reason}", writing) from error
@@ -160,6 +210,20 @@ def bookings_api(path: str, body: dict | None = None):
         raise booking_failure(f"the bookings service at {base} sent a reply that isn't JSON", writing) from error
     except ValueError as error:  # a badly written address, so nothing was sent
         raise BookingsError(f"bad address for the bookings service: {base} ({error})") from error
+
+
+def bookings_api(path: str, body: dict | None = None):
+    """Call the bookings backend as the member in the settings. Signs in first if needed.
+
+    A refused token gets one more sign-in and one more try. A wrong PIN or a second refusal is reported.
+    """
+    base, member = bookings_base(), bookings_member()
+    token = BOOKINGS_TOKENS.get((base, member)) or sign_in(base, member)
+    try:
+        return send(base, path, body, token)
+    except SignedOut:
+        BOOKINGS_TOKENS.pop((base, member), None)
+    return send(base, path, body, sign_in(base, member))
 
 
 def bookings_member() -> str:
