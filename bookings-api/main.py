@@ -176,10 +176,11 @@ class Clash(BaseModel):
 
 @dataclass
 class PinFailures:
-    """Wrong PINs for one Member: when the count started, how many, and until when a lock lasts."""
+    """Tries for one Member: when the window started, wrong PINs so far, tries being checked, and any lock."""
 
     window_start: float
     count: int = 0
+    in_flight: int = 0
     locked_until: float | None = None
 
 
@@ -223,23 +224,22 @@ def create_app(db_path: Path | str | None = None, clock: Callable[[], float] = t
                 "booking_id INTEGER NOT NULL REFERENCES bookings(id), "
                 "item_id INTEGER NOT NULL, PRIMARY KEY (booking_id, item_id))"
             )
-        for table, names in ((MEMBERS, START_MEMBERS), (THINGS, START_THINGS)):
-            if db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() is None:
-                db.executemany(f"INSERT INTO {table} (name) VALUES (?)", [(name,) for name in names])
-        for name in START_MEMBERS:  # a start Member gets the default PIN only while it has none
-            row = db.execute("SELECT pin_hash FROM members WHERE name = ?", (name,)).fetchone()
-            if row is not None and row["pin_hash"] is None:
+        if db.execute(f"SELECT 1 FROM {MEMBERS} LIMIT 1").fetchone() is None:
+            for name in START_MEMBERS:  # the start Members get the default PIN only when the table is first filled
                 salt = secrets.token_bytes(16)
                 db.execute(
-                    "UPDATE members SET pin_salt = ?, pin_hash = ? WHERE name = ?",
-                    (salt.hex(), hash_pin(DEFAULT_PIN, salt), name),
+                    f"INSERT INTO {MEMBERS} (name, pin_salt, pin_hash) VALUES (?, ?, ?)",
+                    (name, salt.hex(), hash_pin(DEFAULT_PIN, salt)),
                 )
+        if db.execute(f"SELECT 1 FROM {THINGS} LIMIT 1").fetchone() is None:
+            db.executemany(f"INSERT INTO {THINGS} (name) VALUES (?)", [(name,) for name in START_THINGS])
 
     app = FastAPI(title="Bookings")
     origins = os.environ.get("CORS_ORIGINS", DEFAULT_CORS_ORIGINS)
+    listed = [o.strip() for o in origins.split(",") if o.strip() and o.strip() != "*"]  # a wildcard never allowed
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=[o.strip() for o in origins.split(",") if o.strip()],
+        allow_origins=listed,
         allow_methods=["GET", "POST"],
         allow_headers=["Content-Type", "Authorization"],
         allow_credentials=True,
@@ -267,24 +267,45 @@ def create_app(db_path: Path | str | None = None, clock: Callable[[], float] = t
             raise HTTPException(status_code=401, detail="Sign in first.", headers={"WWW-Authenticate": "Bearer"})
         return Member(row["id"], row["name"])
 
-    def seconds_locked(key: str, now: float) -> int:
-        with failures_lock:
-            state = failures.get(key)
-            if state is None or state.locked_until is None or now >= state.locked_until:
-                return 0
-            return math.ceil(state.locked_until - now)
+    def start_attempt(key: str, now: float) -> tuple[PinFailures | None, int]:
+        """Reserve a try before its PIN is checked. Wrong PINs plus tries in flight never exceed the limit.
 
-    def record_failure(key: str, now: float) -> None:
+        Returns (state, 0) when the try may go ahead, or (None, seconds) when it is refused.
+        """
         with failures_lock:
             state = failures.get(key)
-            if state is None or now - state.window_start >= PIN_WINDOW or (
-                state.locked_until is not None and now >= state.locked_until
-            ):
-                state = PinFailures(window_start=now)
+            if state is not None and state.locked_until is not None and now < state.locked_until:
+                return None, math.ceil(state.locked_until - now)
+            if state is None or now - state.window_start >= PIN_WINDOW or state.locked_until is not None:
+                state = PinFailures(window_start=now)  # a new window, once an old lock has run out
+                failures[key] = state
+            if state.count + state.in_flight >= PIN_FAILURES_ALLOWED:
+                return None, 1  # refused while the tries in flight decide; not a lock
+            state.in_flight += 1
+            return state, 0
+
+    def finish_attempt(key: str, state: PinFailures, now: float, matched: bool) -> None:
+        with failures_lock:
+            state.in_flight -= 1
+            if matched:
+                if state.locked_until is None:  # a success clears the count, but never a lock already set
+                    state.count = 0
+                return
             state.count += 1
             if state.count >= PIN_FAILURES_ALLOWED:
                 state.locked_until = now + PIN_LOCK
-            failures[key] = state
+
+    def forget_expired(now: float) -> None:
+        """Delete counts whose window has passed, with no tries in flight and no lock still running."""
+        with failures_lock:
+            for key in list(failures):
+                state = failures[key]
+                if (
+                    state.in_flight == 0
+                    and now - state.window_start >= PIN_WINDOW
+                    and (state.locked_until is None or now >= state.locked_until)
+                ):
+                    del failures[key]
 
     @app.post("/login", response_model=SignedIn, responses={
         401: {"description": "Wrong member or PIN."},
@@ -293,28 +314,29 @@ def create_app(db_path: Path | str | None = None, clock: Callable[[], float] = t
     def login(login: Login, request: Request, response: Response) -> SignedIn | JSONResponse:
         key = login.member.casefold()
         now = clock()
-        locked_for = seconds_locked(key, now)
-        if locked_for:
+        forget_expired(now)
+        attempt, wait = start_attempt(key, now)
+        if attempt is None:
             return JSONResponse(
                 status_code=429,
                 content={"detail": "Too many wrong PINs. Wait a few minutes and try again."},
-                headers={"Retry-After": str(locked_for)},
+                headers={"Retry-After": str(wait)},
             )
-        with connect() as db:
-            row = db.execute(
-                "SELECT id, name, pin_salt, pin_hash FROM members WHERE name = ?", (login.member,)
-            ).fetchone()
-        if row is not None and row["pin_hash"] is not None:
-            matched = pin_matches(login.pin, row["pin_salt"], row["pin_hash"])
-        else:
-            pin_matches(login.pin, DUMMY_SALT, DUMMY_DIGEST)  # same work, then refuse
-            matched = False
+        matched = False
+        try:
+            with connect() as db:
+                row = db.execute(
+                    "SELECT id, name, pin_salt, pin_hash FROM members WHERE name = ?", (login.member,)
+                ).fetchone()
+            if row is not None and row["pin_hash"] is not None:
+                matched = pin_matches(login.pin, row["pin_salt"], row["pin_hash"])
+            else:
+                pin_matches(login.pin, DUMMY_SALT, DUMMY_DIGEST)  # same work, then refuse
+        finally:
+            finish_attempt(key, attempt, clock(), matched)
         if not matched:
-            record_failure(key, now)
             return JSONResponse(status_code=401, content={"detail": "Wrong member or PIN."})
 
-        with failures_lock:
-            failures.pop(key, None)
         token = secrets.token_urlsafe(32)
         with connect() as db:
             db.execute("INSERT INTO sessions (token_hash, member_id) VALUES (?, ?)", (token_digest(token), row["id"]))
@@ -405,7 +427,7 @@ def create_app(db_path: Path | str | None = None, clock: Callable[[], float] = t
             members=list(member_ids.values()), things=list(thing_ids.values()), made_by=maker.name,
         )
 
-    @app.get("/bookings")
+    @app.get("/bookings", responses={401: {"description": "Not signed in."}})
     def list_bookings(date: Annotated[Date, Query()], _: Member = Depends(signed_in)) -> list[Booking]:
         with connect() as db:
             rows = db.execute(

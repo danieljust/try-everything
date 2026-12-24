@@ -46,7 +46,8 @@ Every route below except `POST /login` needs a sign-in. Without one the answer i
 ### Sign in
 
 ```bash
-curl -s -c /tmp/bookings-session.txt -X POST http://127.0.0.1:8000/login \
+# Run these from this folder. The cookie jar .cookies.txt is git-ignored.
+curl -s -c .cookies.txt -X POST http://127.0.0.1:8000/login \
   -H "Content-Type: application/json" \
   -d '{"member": "Alice", "pin": "1234"}'
 ```
@@ -57,11 +58,14 @@ Returns `200` with the Member and a token, and sets the same token as a session 
 {"member": "Alice", "token": "b7Qz..."}
 ```
 
-A `PIN` is 4 to 8 digits. A wrong member and a wrong PIN both return `401` with the same message. After 5 wrong PINs for one Member within 5 minutes, that Member gets `429` for 5 minutes, even with the right PIN. A right PIN clears the count. The locks are kept in memory, so a restart clears them.
+A `PIN` is 4 to 8 digits. A wrong member and a wrong PIN both return `401` with the same message. After 5 wrong PINs for one Member within 5 minutes, that Member gets `429` for 5 minutes, even with the right PIN. Tries that are being checked at the same moment count toward the 5, so parallel guesses cannot get past the limit. A right PIN clears the count, but never ends a lock that is already set. Member names are matched regardless of case, so `aLiCe` shares `Alice`'s count. The locks are kept in memory, so a restart clears them.
 
-Later requests can send the cookie, as the examples below do (`-b`), or the token from the reply (here in `TOKEN`):
+Later requests send the cookie jar, as the examples below do (`-b .cookies.txt`). Or send the token from the reply as a Bearer header, by copying it into `TOKEN` first:
 
 ```bash
+curl -s -b .cookies.txt "http://127.0.0.1:8000/me"
+# or, with the token copied from the sign-in reply:
+TOKEN=b7Qz...
 curl -s -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8000/me"
 ```
 
@@ -75,7 +79,7 @@ A session lasts until `POST /logout`. Tokens are random, and the database holds 
 The signed-in Member makes the booking, and it is recorded as `made_by`. That Member may book for anyone, and does not need to be in the booking.
 
 ```bash
-curl -s -b /tmp/bookings-session.txt -X POST http://127.0.0.1:8000/bookings \
+curl -s -b .cookies.txt -X POST http://127.0.0.1:8000/bookings \
   -H "Content-Type: application/json" \
   -d '{"date": "2026-12-24", "time": "12:00", "title": "Lunch with Stefan", "duration": 90, "members": ["Alice", "Bob"], "things": ["car"]}'
 ```
@@ -110,7 +114,7 @@ A booking lasts `duration` minutes from its `time`. Omit `duration` for 30 minut
 A booking must end by midnight of its own day. Bookings never cross midnight:
 
 ```bash
-curl -s -b /tmp/bookings-session.txt -X POST http://127.0.0.1:8000/bookings \
+curl -s -b .cookies.txt -X POST http://127.0.0.1:8000/bookings \
   -H "Content-Type: application/json" \
   -d '{"date": "2026-12-24", "time": "13:00", "title": "Late dinner", "duration": 1440, "members": ["Alice"]}'
 ```
@@ -124,7 +128,7 @@ Returns `422`:
 A whole-day booking is `time` `00:00` with `duration` `1440`, which is accepted:
 
 ```bash
-curl -s -b /tmp/bookings-session.txt -X POST http://127.0.0.1:8000/bookings \
+curl -s -b .cookies.txt -X POST http://127.0.0.1:8000/bookings \
   -H "Content-Type: application/json" \
   -d '{"date": "2026-12-31", "time": "00:00", "title": "Trip to Lisbon", "duration": 1440, "members": ["Alice", "Bob"]}'
 ```
@@ -140,7 +144,7 @@ Returns `201`:
 Bookings on the same day clash only when they overlap in time and share a Member or a Thing. A booking occupies its start up to, but not including, its end, so one may start exactly when another ends. Different Members can be busy at the same time, but a Thing cannot be in two overlapping bookings. A booking that clashes returns `409` and nothing is stored. The body names the clashing booking, and `busy` lists the shared Members and Things. Using the lunch booking from above (`12:00`, 90 minutes, Alice and Bob, the car), Alice booking a coffee at `12:30`:
 
 ```bash
-curl -s -b /tmp/bookings-session.txt -X POST http://127.0.0.1:8000/bookings \
+curl -s -b .cookies.txt -X POST http://127.0.0.1:8000/bookings \
   -H "Content-Type: application/json" \
   -d '{"date": "2026-12-24", "time": "12:30", "title": "Coffee", "members": ["Alice"]}'
 ```
@@ -151,12 +155,12 @@ Returns `409`:
 {"detail": "A member or thing you asked for is busy in an overlapping booking.", "clashing_booking": {"id": 1, "time": "12:00", "duration": 90, "title": "Lunch with Stefan", "members": ["Alice", "Bob"], "things": ["car"], "made_by": "Alice"}, "busy": ["Alice"]}
 ```
 
-Overlaps are checked on the same day only. There are no users or calendars yet.
+Overlaps are checked on the same day only.
 
 ### `GET /bookings?date=YYYY-MM-DD`
 
 ```bash
-curl -s -b /tmp/bookings-session.txt "http://127.0.0.1:8000/bookings?date=2026-12-24"
+curl -s -b .cookies.txt "http://127.0.0.1:8000/bookings?date=2026-12-24"
 ```
 
 Returns `200` and a JSON list of that day's bookings, each with its `duration`, `members`, `things` and `made_by`, sorted by time. A day with no bookings returns `[]`. A missing or invalid `date` returns `422`, and no sign-in returns `401`.

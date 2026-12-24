@@ -1,6 +1,7 @@
+import contextlib
 import hashlib
 import sqlite3
-import contextlib
+import threading
 
 from fastapi.testclient import TestClient
 
@@ -156,6 +157,7 @@ def test_tokens_are_stored_only_as_hashes(tmp_path):
 
 
 def test_pins_are_stored_only_as_salted_hashes(tmp_path):
+    """Checks the stored columns: no PIN in clear, a 16-byte salt per Member, a 32-byte scrypt digest."""
     db = tmp_path / "b.db"
     with TestClient(create_app(db_path=db)):
         pass
@@ -169,8 +171,10 @@ def test_pins_are_stored_only_as_salted_hashes(tmp_path):
     assert alice_hash and bob_hash and alice_salt and bob_salt
     assert alice_salt != bob_salt  # a random salt per Member
     assert alice_hash != bob_hash  # the same PIN gives different hashes
-    assert b"1234" not in db.read_bytes()
-    assert hashlib.sha256(b"1234").hexdigest() not in (alice_hash, bob_hash)
+    for salt, digest in [(alice_salt, alice_hash), (bob_salt, bob_hash)]:
+        assert len(bytes.fromhex(salt)) == 16
+        assert len(bytes.fromhex(digest)) == 32
+        assert digest not in ("1234", hashlib.sha256(b"1234").hexdigest())
 
 
 def test_the_start_members_have_the_default_pin_1234(tmp_path):
@@ -271,3 +275,113 @@ def test_other_origins_get_no_credentials(tmp_path, sign_in):
         simple = client.get("/me", headers={"Origin": STRANGER})
 
     assert "access-control-allow-origin" not in simple.headers  # browsers need this to share the reply
+
+
+def test_the_stored_pin_is_a_slow_salted_scrypt_of_the_pin(tmp_path):
+    db = tmp_path / "b.db"
+    with TestClient(create_app(db_path=db)):
+        pass
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        salt, digest = conn.execute("SELECT pin_salt, pin_hash FROM members WHERE name = 'Alice'").fetchone()
+
+    expected = hashlib.scrypt(b"1234", salt=bytes.fromhex(salt), n=2**14, r=8, p=1, dklen=32).hex()
+    assert digest == expected
+
+
+def test_a_lock_on_alice_also_blocks_the_same_name_in_other_case(tmp_path):
+    clock = Clock()
+    with TestClient(create_app(db_path=tmp_path / "b.db", clock=clock)) as client:
+        for _ in range(5):
+            login(client, member="Alice", pin="0000")
+
+        assert login(client, member="aLiCe").status_code == 429
+
+
+def test_parallel_wrong_pins_are_counted_before_they_are_checked(tmp_path):
+    """Thirty tries at once: the first five are counted and refused; the rest must not be checked at all."""
+    with TestClient(create_app(db_path=tmp_path / "b.db")) as client:
+        barrier = threading.Barrier(30)
+        statuses = []
+        lock = threading.Lock()
+
+        def attempt():
+            barrier.wait()
+            status = login(client, pin="0000").status_code
+            with lock:
+                statuses.append(status)
+
+        threads = [threading.Thread(target=attempt) for _ in range(30)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        assert statuses.count(401) <= 5
+        assert statuses.count(401) + statuses.count(429) == 30
+        assert login(client, pin="1234").status_code == 429
+
+
+def test_a_right_pin_while_locked_is_refused_and_does_not_end_the_lock(tmp_path):
+    clock = Clock()
+    with TestClient(create_app(db_path=tmp_path / "b.db", clock=clock)) as client:
+        for _ in range(5):
+            login(client, pin="0000")
+
+        assert login(client, pin="1234").status_code == 429
+        clock.now += 100
+        assert login(client, pin="1234").status_code == 429
+
+
+def test_a_start_members_pin_is_not_given_back_on_restart(tmp_path):
+    db = tmp_path / "b.db"
+    with TestClient(create_app(db_path=db)):
+        pass
+    with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("UPDATE members SET pin_salt = NULL, pin_hash = NULL WHERE name = 'Alice'")
+
+    with TestClient(create_app(db_path=db)) as restarted:
+        assert login(restarted, member="Alice").status_code == 401
+
+
+def test_a_member_added_by_hand_without_a_pin_is_not_given_1234_on_restart(tmp_path):
+    db = tmp_path / "b.db"
+    with TestClient(create_app(db_path=db)):
+        pass
+    with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("INSERT INTO members (name) VALUES ('Carol')")
+
+    with TestClient(create_app(db_path=db)) as restarted:
+        assert login(restarted, member="Carol").status_code == 401
+
+
+def test_a_start_member_gets_1234_only_when_the_members_table_is_first_filled(tmp_path):
+    db = tmp_path / "b.db"
+    with TestClient(create_app(db_path=db)):
+        pass
+    with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("UPDATE members SET name = 'Robert', pin_salt = NULL, pin_hash = NULL WHERE name = 'Bob'")
+
+    with TestClient(create_app(db_path=db)) as restarted:
+        assert login(restarted, member="Robert").status_code == 401
+        assert login(restarted, member="Bob").status_code == 401
+
+
+def test_cors_origins_never_allow_a_wildcard_with_credentials(tmp_path, monkeypatch):
+    monkeypatch.setenv("CORS_ORIGINS", "*, http://localhost:3000")
+    with TestClient(create_app(db_path=tmp_path / "b.db")) as client:
+        login(client)
+        anyone = client.get("/me", headers={"Origin": STRANGER})
+        listed = client.get("/me", headers={"Origin": "http://localhost:3000"})
+
+    assert "access-control-allow-origin" not in anyone.headers
+    assert listed.headers["access-control-allow-origin"] == "http://localhost:3000"
+    assert listed.headers["access-control-allow-origin"] != "*"
+
+
+def test_a_wildcard_alone_allows_no_origin(tmp_path, monkeypatch):
+    monkeypatch.setenv("CORS_ORIGINS", "*")
+    with TestClient(create_app(db_path=tmp_path / "b.db")) as client:
+        login(client)
+        reply = client.get("/me", headers={"Origin": STRANGER})
+
+    assert "access-control-allow-origin" not in reply.headers

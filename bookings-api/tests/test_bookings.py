@@ -360,6 +360,12 @@ def test_the_openapi_schema_describes_the_create_responses(client):
     assert "409" in operation["responses"]
 
 
+def test_the_openapi_schema_says_listing_needs_a_sign_in(client):
+    schema = client.get("/openapi.json").json()
+
+    assert "401" in schema["paths"]["/bookings"]["get"]["responses"]
+
+
 def test_concurrent_identical_requests_create_exactly_one_booking(tmp_path, sign_in):
     """Without an immediate transaction, a dozen parallel requests all pass the overlap check."""
     for round_number in range(3):
