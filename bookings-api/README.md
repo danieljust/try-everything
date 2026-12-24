@@ -368,7 +368,7 @@ Phones reach the server over https on the home Wi-Fi, with a certificate this la
 
 **Development values.** The start Members' PIN `1234` and the admin panel's `admin` / `admin` are for local development only. Anyone on the home Wi-Fi who knows them can sign in as those Members or open the admin panel. Set `ADMIN_USER` and `ADMIN_PASSWORD` before any other use.
 
-**Set the PINs first.** While a Member's PIN is still `1234`, that Member can sign in only on this laptop, and their open sessions stop working on the Wi-Fi. A phone that tries is told to change the PIN in the admin panel. So sign in on the laptop, open the admin panel, and give each Member a PIN before a phone is set up for them.
+**Set the PINs first.** While a Member's PIN is still `1234`, that Member can sign in only on this laptop, and their open sessions stop working on the Wi-Fi. A phone that tries is told to change the PIN in the admin panel. So before a phone is set up, start the normal server (see [Run](#run)), open http://127.0.0.1:8000/admin on the laptop, and give each Member a new PIN. Use that address: the server from `start_lan.sh` sees even this laptop as coming from the Wi-Fi.
 
 **The API documentation** (`/docs`, `/redoc`, `/openapi.json`) is for this laptop only. The server answers only to the LAN address, its `.local` name, `localhost` and the loopback addresses; any other host name in the request is refused with `400`.
 
