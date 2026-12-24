@@ -167,6 +167,15 @@ def bookings_member() -> str:
     return (os.environ.get("BOOKINGS_MEMBER") or "").strip() or DEFAULT_BOOKINGS_MEMBER
 
 
+def join_names(names: list[str]) -> str:
+    """Names for a sentence: "Alice", "Alice and Bob", "Alice, Bob and Carol", or "none"."""
+    if not names:
+        return "none"
+    if len(names) == 1:
+        return names[0]
+    return f"{', '.join(names[:-1])} and {names[-1]}"
+
+
 def add_booking(date: str, time: str, title: str, duration: int | None = None) -> str:
     """Book through the backend, which validates the values. Without a duration it assumes 30 minutes."""
     body = {"date": date, "time": time, "title": title, "members": [bookings_member()]}
@@ -176,7 +185,8 @@ def add_booking(date: str, time: str, title: str, duration: int | None = None) -
     try:
         return (
             f"Booked: {saved['date']} {saved['time']} {saved['title']} "
-            f"({saved['duration']} minutes, id {saved['id']})"
+            f"({saved['duration']} minutes, id {saved['id']}). "
+            f"Members: {join_names(saved['members'])}. Things: {join_names(saved['things'])}."
         )
     except (KeyError, TypeError) as error:
         raise booking_failure("the bookings service sent an unexpected reply", writing=True) from error
@@ -188,7 +198,11 @@ def list_bookings(date: str) -> str:
     try:
         if not isinstance(bookings, list):  # or an odd reply would read as an empty day
             raise TypeError("not a list")
-        entries = [f"{booking['time']} {booking['title']} ({booking['duration']} minutes)" for booking in bookings]
+        entries = [
+            f"{booking['time']} {booking['title']} ({booking['duration']} minutes; "
+            f"members: {join_names(booking['members'])}; things: {join_names(booking['things'])})"
+            for booking in bookings
+        ]
     except (KeyError, TypeError) as error:
         raise BookingsError("the bookings service sent an unexpected reply") from error
     if not entries:
@@ -218,8 +232,9 @@ TOOLS = {
     }),
     "add_booking": (add_booking, {
         "description": (
-            "Create a booking. Give the duration in minutes; 'all day' means time '00:00' and duration 1440. "
-            f"{CONCRETE_DATE}"
+            "Create a booking for this app's own member, set in the settings. It cannot book for other people "
+            "or add things, so say that if asked. Give the duration in minutes; 'all day' means time '00:00' "
+            f"and duration 1440. {CONCRETE_DATE}"
         ),
         "parameters": {
             "type": "object",

@@ -66,7 +66,7 @@ Returns `201`:
 
 A Member is a person in the family, and a Thing is something shared, such as the car. Both are looked up by name. The names match regardless of case, and each booking returns them as stored: `"bob"` is saved as `Bob`. A name repeated in one list counts once.
 
-The start lists are Members `Alice` and `Bob`, and Things `car` and `PS5`. They are kept in the database and are filled on first start. A name that is not on the list returns `422`, and nothing is stored. A booking needs at least one Member; a Thing cannot be booked alone, so `members` is required even when `things` is given.
+The start lists are Members `Alice` and `Bob`, and Things `car` and `PS5`. They are kept in the database. A table is filled with its start names only while it is empty, so a name removed or renamed by hand stays so after a restart. A name that is not on the list returns `422`, and nothing is stored. A booking needs at least one Member; a Thing cannot be booked alone, so `members` is required even when `things` is given.
 
 ### Durations
 
@@ -150,4 +150,4 @@ Set these as environment variables before starting the server.
 
 ## Not included
 
-Edit, delete, fetch one booking, a health check, authentication, timezones, bookings that cross midnight, overlap checks across days, users or calendars, and adding or renaming Members and Things (the start lists are fixed for now).
+Edit, delete, fetch one booking, a health check, authentication, timezones, bookings that cross midnight, overlap checks across days, and users or calendars. There is no way yet to add, rename or remove Members and Things.

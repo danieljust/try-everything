@@ -18,7 +18,7 @@ DEFAULT_DB = Path(__file__).parent / "data" / "bookings.db"
 DEFAULT_CORS_ORIGINS = "http://localhost:5173"  # a Vite dev server
 DEFAULT_DURATION = 30  # minutes
 MINUTES_PER_DAY = 24 * 60
-START_MEMBERS = ["Alice", "Bob"]  # inserted on first start; the tables are then kept as they are
+START_MEMBERS = ["Alice", "Bob"]  # put in a table only while that table is empty, so later edits stay
 START_THINGS = ["car", "PS5"]
 
 
@@ -148,8 +148,9 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
                 "booking_id INTEGER NOT NULL REFERENCES bookings(id), "
                 "item_id INTEGER NOT NULL, PRIMARY KEY (booking_id, item_id))"
             )
-        db.executemany("INSERT OR IGNORE INTO members (name) VALUES (?)", [(name,) for name in START_MEMBERS])
-        db.executemany("INSERT OR IGNORE INTO things (name) VALUES (?)", [(name,) for name in START_THINGS])
+        for table, names in ((MEMBERS, START_MEMBERS), (THINGS, START_THINGS)):
+            if db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() is None:
+                db.executemany(f"INSERT INTO {table} (name) VALUES (?)", [(name,) for name in names])
 
     app = FastAPI(title="Bookings")
     origins = os.environ.get("CORS_ORIGINS", DEFAULT_CORS_ORIGINS)

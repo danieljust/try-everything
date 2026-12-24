@@ -1,3 +1,4 @@
+import contextlib
 import importlib.util
 import shutil
 import sqlite3
@@ -7,7 +8,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from main import create_app
+from main import MEMBERS, THINGS, create_app
 
 PROJECT = Path(__file__).parent.parent
 DEV_SERVER = "http://localhost:5173"
@@ -502,6 +503,48 @@ def test_listing_a_day_returns_the_members_and_things_of_each_booking(client):
         ("Standup", ["Alice"], []),
         ("Drive", ["Alice", "Bob"], ["car"]),
     ]
+
+
+def test_a_clash_is_found_behind_an_unrelated_overlapping_booking(client):
+    client.post("/bookings", json=booking("12:00", 60, "Alice's hour", members=["Alice"]))
+    client.post("/bookings", json=booking("12:00", 60, "Bob's hour", members=["Bob"]))
+
+    response = client.post("/bookings", json=booking("12:30", 30, "Bob again", members=["Bob"]))
+
+    assert response.status_code == 409
+    assert response.json()["busy"] == ["Bob"]
+    assert response.json()["clashing_booking"]["title"] == "Bob's hour"
+
+
+def test_a_member_and_a_thing_added_straight_to_the_database_can_be_booked(tmp_path):
+    db = tmp_path / "added.db"
+    with TestClient(create_app(db_path=db)):
+        pass
+    with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute(f"INSERT INTO {MEMBERS} (name) VALUES ('Carol')")
+        conn.execute(f"INSERT INTO {THINGS} (name) VALUES ('bike')")
+
+    with TestClient(create_app(db_path=db)) as client:
+        response = client.post("/bookings", json={**LUNCH, "members": ["carol"], "things": ["BIKE"]})
+
+    assert response.status_code == 201
+    assert response.json()["members"] == ["Carol"]
+    assert response.json()["things"] == ["bike"]
+
+
+def test_a_name_removed_or_renamed_by_hand_stays_so_after_a_restart(tmp_path):
+    db = tmp_path / "edited.db"
+    with TestClient(create_app(db_path=db)):
+        pass
+    with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute(f"UPDATE {MEMBERS} SET name = 'Robert' WHERE name = 'Bob'")
+        conn.execute(f"DELETE FROM {THINGS} WHERE name = 'car'")
+
+    with TestClient(create_app(db_path=db)) as restarted:
+        assert restarted.post("/bookings", json={**LUNCH, "members": ["Bob"]}).status_code == 422
+        assert restarted.post("/bookings", json={**LUNCH, "members": ["Robert"]}).status_code == 201
+        later = {**LUNCH, "date": "2026-12-25", "members": ["Alice"], "things": ["car"]}
+        assert restarted.post("/bookings", json=later).status_code == 422
 
 
 def test_the_start_members_and_things_survive_starting_again_on_the_same_database(tmp_path):
