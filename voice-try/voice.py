@@ -211,7 +211,7 @@ TOOLS = {
     }),
     "add_booking": (add_booking, {
         "description": (
-            "Book a booking. Give the duration in minutes; 'all day' means time '00:00' and duration 1440. "
+            "Create a booking. Give the duration in minutes; 'all day' means time '00:00' and duration 1440. "
             f"{CONCRETE_DATE}"
         ),
         "parameters": {

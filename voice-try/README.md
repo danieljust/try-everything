@@ -102,7 +102,7 @@ The model can call four functions, defined in `voice.py` in the `TOOLS` table. E
 |---|---|
 | `get_current_time` | Current date and time. The model uses it to turn "Friday" into a real date. |
 | `calculate` | Arithmetic only, evaluated safely. |
-| `add_booking` | Books through the bookings backend: `date`, `time`, `title`, and an optional `duration` in minutes (30 unless said). "Book 3pm next Friday for an hour for a dentist visit." "Book the whole day" is `00:00` for 1440 minutes. |
+| `add_booking` | Books through the bookings backend: `date`, `time`, `title`, and an optional `duration` in minutes (30 unless said). "Book the dentist at 3pm Friday for an hour." "Book the whole day" is `00:00` for 1440 minutes. |
 | `list_bookings` | Reads one day's bookings from the backend, with each duration: `date`. "What's on Friday?" |
 
 ### Booking needs the backend running
