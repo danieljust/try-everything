@@ -680,8 +680,10 @@ newForm.addEventListener("submit", (event) => {
 // The command box. A command gets either an answer, or a proposal that changes nothing until Confirm.
 const COMMAND_CONTROLS = ["command-send", "command-confirm", "command-cancel"];
 
+// Forgets the typed command, its reply and any proposal: used on sign-out and when another Member signs in.
 function clearCommand() {
   state.proposal = null;
+  $("command-form").elements.text.value = "";
   $("command-reply").textContent = "";
   $("command-understood").textContent = "";
   $("command-proposal").hidden = true;
@@ -714,6 +716,9 @@ $("command-form").addEventListener("submit", (event) => {
   const form = event.currentTarget;
   whileCommandBusy(async () => {
     const session = state.session;
+    // A new command replaces the old proposal, which then cannot be confirmed from this page.
+    state.proposal = null;
+    $("command-proposal").hidden = true;
     const reply = await call("POST", "/commands", { text: form.elements.text.value });
     if (session !== state.session) return;
     if (reply.status === 401) {
@@ -725,7 +730,7 @@ $("command-form").addEventListener("submit", (event) => {
       return;
     }
     const body = await reply.json();
-    form.elements.text.value = "";
+    if (!body.refused) form.elements.text.value = "";  // a refusal keeps what was typed, to be fixed and sent again
     if (body.proposal) {
       showProposal(body.proposal);
       return;

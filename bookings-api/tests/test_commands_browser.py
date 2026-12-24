@@ -60,7 +60,8 @@ def answer_for(masked):
     if lowered.startswith("what is on"):
         return tool_reply("list_bookings", {"date": FUTURE})
     if lowered.startswith("cancel"):
-        return tool_reply("cancel_booking", {"date": FUTURE, "title": "Lunch"})
+        title = "Nothing" if "nothing" in lowered else "Lunch"
+        return tool_reply("cancel_booking", {"date": FUTURE, "title": title})
     if lowered.startswith("move"):
         return tool_reply("move_booking", {"current_date": FUTURE, "current_title": "Lunch", "new_time": "13:00"})
     return tool_reply("create_booking", {
@@ -210,6 +211,33 @@ def test_every_command_control_works_in_the_browser(server, router, viewport):
             expect(confirm).to_be_enabled()
             confirm.click()
             expect(reply).to_contain_text("Booked 'Lunch'")
+
+            # A refusal shows its reason and keeps what was typed, so it can be fixed and sent again.
+            page.get_by_label("Command").fill("cancel nothing")
+            send.click()
+            expect(reply).to_contain_text("No Booking called 'Nothing'")
+            expect(page.get_by_label("Command")).to_have_value("cancel nothing")
+
+            # A new command takes the place of a proposal still waiting, which can no longer be confirmed here.
+            page.get_by_label("Command").fill("lunch with Bob at one")
+            send.click()
+            expect(confirm).to_be_visible()
+            page.get_by_label("Command").fill(f"what is on {FUTURE}")
+            send.click()
+            expect(page.locator("#command-proposal")).to_be_hidden()
+            expect(reply).to_contain_text("Bookings on")
+
+            # Signing out, and signing in as another Member, clear the box, its reply and any proposal.
+            page.get_by_label("Command").fill("half typed for alice")
+            page.locator("#sign-out").click()
+            expect(page.locator("#sign-in")).to_be_visible()
+            page.get_by_label("Member name").fill("Bob")
+            page.get_by_label("PIN", exact=True).fill("1234")
+            page.get_by_role("button", name="Sign in", exact=True).click()
+            expect(page.locator("#app")).to_be_visible()
+            expect(page.get_by_label("Command")).to_have_value("")
+            expect(reply).to_have_text("")
+            expect(page.locator("#command-proposal")).to_be_hidden()
 
             assert no_sideways_scroll(page), "the command box is wider than the phone"
         finally:
