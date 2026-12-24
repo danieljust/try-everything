@@ -108,6 +108,16 @@ Returns `409`:
 
 Overlaps are checked on the same day only, and the rule is global: there are no users or calendars yet.
 
+### `GET /bookings?date=YYYY-MM-DD`
+
+```bash
+curl -s "http://127.0.0.1:8000/bookings?date=2026-12-24"
+```
+
+Returns `200` and a JSON list of that day's bookings, each with its `duration`, sorted by time. A day with no bookings returns `[]`. A missing or invalid `date` returns `422`.
+
+Dates and times are plain local values: no timezone. Callers turn "next Friday" into a real date before calling.
+
 ## Seed script
 
 `seed.py` fills a running server with about 10 fake bookings, on days relative to today, including one whole-day booking. It uses only the Python standard library and talks to the server over HTTP:
