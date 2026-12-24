@@ -18,18 +18,19 @@ import urllib.request
 DEFAULT_BASE_URL = "http://127.0.0.1:8000"
 TIMEOUT_SECONDS = 5
 
-# (days from today, time, duration in minutes, title). Duration 1440 at 00:00 is a whole-day booking.
+# (days from today, time, duration in minutes, title, members, things).
+# Duration 1440 at 00:00 is a whole-day booking. Names are the start Members and Things of the backend.
 SAMPLES = [
-    (0, "09:00", 30, "Standup"),
-    (0, "12:00", 60, "Lunch with Stefan"),
-    (1, "00:00", 1440, "Trip to Lisbon"),
-    (2, "15:00", 45, "Dentist visit"),
-    (2, "16:00", 90, "Team planning"),
-    (3, "08:30", 30, "Gym"),
-    (5, "11:00", 60, "Design review"),
-    (6, "18:00", 120, "Dinner with friends"),
-    (7, "09:30", 30, "Call the accountant"),
-    (9, "14:00", 30, "Coffee with Maria"),
+    (0, "09:00", 30, "Standup", ["Alice"], []),
+    (0, "12:00", 60, "Lunch with Stefan", ["Alice", "Bob"], []),
+    (1, "00:00", 1440, "Trip to Lisbon", ["Alice", "Bob"], []),
+    (2, "15:00", 45, "Dentist visit", ["Bob"], []),
+    (2, "16:00", 90, "Team planning", ["Alice"], []),
+    (3, "08:30", 30, "Gym", ["Bob"], ["car"]),
+    (5, "11:00", 60, "Design review", ["Alice"], []),
+    (6, "18:00", 120, "Movie night", ["Alice", "Bob"], ["PS5"]),
+    (7, "09:30", 30, "Call the accountant", ["Bob"], []),
+    (9, "14:00", 30, "Coffee with Maria", ["Alice"], ["car"]),
 ]
 
 
@@ -45,8 +46,10 @@ def normalise(base_url):
     return base_url.strip().rstrip("/")
 
 
-def post_booking(base_url, date, time, duration, title):
-    body = json.dumps({"date": date, "time": time, "duration": duration, "title": title}).encode()
+def post_booking(base_url, date, time, duration, title, members, things):
+    body = json.dumps({
+        "date": date, "time": time, "duration": duration, "title": title, "members": members, "things": things,
+    }).encode()
     request = urllib.request.Request(
         f"{base_url}/bookings", data=body, headers={"Content-Type": "application/json"}, method="POST"
     )
@@ -71,11 +74,11 @@ def main(base_url):
     base_url = normalise(base_url)
     today = datetime.date.today()
     failures = 0
-    for days, time, duration, title in SAMPLES:
+    for days, time, duration, title, members, things in SAMPLES:
         date = (today + datetime.timedelta(days=days)).isoformat()
         label = f"{date} {time} ({duration} min) {title}"
         try:
-            status, payload = post_booking(base_url, date, time, duration, title)
+            status, payload = post_booking(base_url, date, time, duration, title, members, things)
         except Unreachable as error:
             sys.exit(f"seed: cannot reach the backend at {base_url} ({error}); is it running?")
         if status == 201:

@@ -1,23 +1,28 @@
+import contextlib
 import importlib.util
 import shutil
+import sqlite3
 import threading
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
-from main import create_app
+from main import MEMBERS, THINGS, create_app
 
 PROJECT = Path(__file__).parent.parent
 DEV_SERVER = "http://localhost:5173"
 STRANGER = "http://evil.example"
 PREFLIGHT = {"Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": "content-type"}
-LUNCH = {"date": "2026-12-24", "time": "12:00", "title": "Lunch with Stefan"}
-LUNCH_RECORD = {**LUNCH, "duration": 30}
+LUNCH = {"date": "2026-12-24", "time": "12:00", "title": "Lunch with Stefan", "members": ["Alice"]}
+LUNCH_RECORD = {**LUNCH, "duration": 30, "things": []}
 
 
-def booking(time, duration, title="Booking", date="2026-12-24"):
-    return {"date": date, "time": time, "title": title, "duration": duration}
+def booking(time, duration, title="Booking", date="2026-12-24", members=("Alice",), things=()):
+    return {
+        "date": date, "time": time, "title": title, "duration": duration,
+        "members": list(members), "things": list(things),
+    }
 
 
 def test_creating_a_booking_returns_it_with_an_id(client):
@@ -38,7 +43,7 @@ def test_listing_a_day_returns_its_bookings(client):
 
 def test_a_day_is_sorted_by_time(client):
     for time, title in [("15:00", "Dentist"), ("09:00", "Standup"), ("09:30", "Coffee")]:
-        client.post("/bookings", json={"date": "2026-12-24", "time": time, "title": title})
+        client.post("/bookings", json={"date": "2026-12-24", "time": time, "title": title, "members": ["Alice"]})
 
     response = client.get("/bookings", params={"date": "2026-12-24"})
 
@@ -79,7 +84,10 @@ def test_two_bookings_at_the_same_date_and_time_clash(client):
 
     assert first.status_code == 201
     assert second.status_code == 409
-    assert second.json()["clashing_booking"] == {"id": 1, "time": "12:00", "duration": 30, "title": "Lunch with Stefan"}
+    assert second.json()["clashing_booking"] == {
+        "id": 1, "time": "12:00", "duration": 30, "title": "Lunch with Stefan", "members": ["Alice"], "things": [],
+    }
+    assert second.json()["busy"] == ["Alice"]
     assert len(client.get("/bookings", params={"date": "2026-12-24"}).json()) == 1
 
 
@@ -218,7 +226,7 @@ def test_a_duration_given_in_minutes_is_kept_and_listed(client):
     assert response.status_code == 201
     assert response.json()["duration"] == 90
     listed = client.get("/bookings", params={"date": "2026-12-24"}).json()
-    assert listed == [{"id": 1, **LUNCH, "duration": 90}]
+    assert listed == [{"id": 1, **LUNCH_RECORD, "duration": 90}]
 
 
 def test_the_shortest_allowed_duration_is_15_minutes(client):
@@ -276,7 +284,9 @@ def test_a_booking_that_starts_at_the_same_time_as_another_clashes(client):
     response = client.post("/bookings", json=booking("10:00", 30, "Haircut"))
 
     assert response.status_code == 409
-    assert response.json()["clashing_booking"] == {"id": 1, "time": "10:00", "duration": 60, "title": "Dentist"}
+    assert response.json()["clashing_booking"] == {
+        "id": 1, "time": "10:00", "duration": 60, "title": "Dentist", "members": ["Alice"], "things": [],
+    }
 
 
 def test_a_booking_inside_another_clashes(client):
@@ -303,7 +313,9 @@ def test_a_booking_that_overlaps_by_one_minute_clashes(client):
     response = client.post("/bookings", json=booking("10:29", 30, "Review"))
 
     assert response.status_code == 409
-    assert response.json()["clashing_booking"] == {"id": 1, "time": "10:00", "duration": 30, "title": "Standup"}
+    assert response.json()["clashing_booking"] == {
+        "id": 1, "time": "10:00", "duration": 30, "title": "Standup", "members": ["Alice"], "things": [],
+    }
 
 
 def test_a_clashing_booking_is_not_stored(client):
@@ -364,3 +376,185 @@ def test_concurrent_identical_requests_create_exactly_one_booking(tmp_path):
                 thread.join()
 
         assert sorted(statuses) == [201] + [409] * 11
+
+
+# Members: who a Booking is for. Things: what it uses. A Member is needed; a Thing is never booked alone.
+
+def test_a_booking_without_members_is_rejected(client):
+    body = {key: value for key, value in LUNCH.items() if key != "members"}
+
+    response = client.post("/bookings", json=body)
+
+    assert response.status_code == 422
+    assert "members" in str(response.json()["detail"])
+
+
+def test_a_thing_without_a_member_is_rejected(client):
+    body = {key: value for key, value in LUNCH.items() if key != "members"}
+
+    response = client.post("/bookings", json={**body, "things": ["car"]})
+
+    assert response.status_code == 422
+    assert client.get("/bookings", params={"date": "2026-12-24"}).json() == []
+
+
+@pytest.mark.parametrize(
+    "members",
+    [[], [""], ["   "], ["\u200b"], ["x" * 51], "Alice", None],
+)
+def test_an_empty_or_invalid_member_list_is_rejected(client, members):
+    response = client.post("/bookings", json={**LUNCH, "members": members})
+
+    assert response.status_code == 422
+    assert "members" in str(response.json()["detail"])
+
+
+def test_a_booking_without_things_has_none(client):
+    response = client.post("/bookings", json=LUNCH)
+
+    assert response.json()["things"] == []
+
+
+def test_members_and_things_are_matched_regardless_of_case_and_returned_as_stored(client):
+    response = client.post("/bookings", json={**LUNCH, "members": ["bob", "ALICE"], "things": ["ps5", "CAR"]})
+
+    assert response.status_code == 201
+    assert response.json()["members"] == ["Alice", "Bob"]
+    assert response.json()["things"] == ["car", "PS5"]
+
+
+def test_a_name_repeated_in_a_list_counts_once(client):
+    response = client.post("/bookings", json={**LUNCH, "members": ["Alice", "alice"], "things": ["car", "CAR"]})
+
+    assert response.status_code == 201
+    assert response.json()["members"] == ["Alice"]
+    assert response.json()["things"] == ["car"]
+
+
+@pytest.mark.parametrize("field, value", [("members", ["Carol"]), ("things", ["bike"])])
+def test_an_unknown_member_or_thing_is_rejected_and_nothing_is_stored(client, field, value):
+    response = client.post("/bookings", json={**LUNCH, field: value})
+
+    assert response.status_code == 422
+    assert field in str(response.json()["detail"])
+    assert client.get("/bookings", params={"date": "2026-12-24"}).json() == []
+
+
+def test_different_members_can_be_busy_at_the_same_time(client):
+    assert client.post("/bookings", json={**LUNCH, "members": ["Alice"]}).status_code == 201
+    assert client.post("/bookings", json={**LUNCH, "members": ["Bob"]}).status_code == 201
+
+
+def test_a_shared_member_in_an_overlapping_booking_clashes_and_names_them(client):
+    client.post("/bookings", json=booking("12:00", 30, "Walk", members=["Alice", "Bob"], things=["car"]))
+
+    response = client.post("/bookings", json=booking("12:15", 30, "Coffee", members=["Bob"]))
+
+    assert response.status_code == 409
+    assert response.json()["busy"] == ["Bob"]
+    assert response.json()["clashing_booking"] == {
+        "id": 1, "time": "12:00", "duration": 30, "title": "Walk", "members": ["Alice", "Bob"], "things": ["car"],
+    }
+
+
+def test_a_shared_thing_clashes_even_when_the_members_differ(client):
+    client.post("/bookings", json=booking("12:00", 60, "Drive", members=["Alice"], things=["car"]))
+
+    response = client.post("/bookings", json=booking("12:30", 30, "Drive to gym", members=["Bob"], things=["car"]))
+
+    assert response.status_code == 409
+    assert response.json()["busy"] == ["car"]
+
+
+def test_busy_names_every_shared_member_and_thing(client):
+    client.post("/bookings", json=booking("12:00", 60, "Movie night", members=["Alice", "Bob"], things=["car", "PS5"]))
+
+    response = client.post(
+        "/bookings", json=booking("12:30", 30, "Game", members=["Bob", "Alice"], things=["PS5", "car"])
+    )
+
+    assert response.status_code == 409
+    assert response.json()["busy"] == ["Alice", "Bob", "car", "PS5"]
+
+
+def test_a_booking_that_shares_no_member_or_thing_can_overlap_in_time(client):
+    client.post("/bookings", json=booking("12:00", 60, "Drive", members=["Alice"], things=["car"]))
+
+    response = client.post("/bookings", json=booking("12:30", 30, "Game", members=["Bob"], things=["PS5"]))
+
+    assert response.status_code == 201
+
+
+def test_a_shared_thing_back_to_back_is_accepted(client):
+    client.post("/bookings", json=booking("12:00", 30, "Drive", members=["Alice"], things=["car"]))
+
+    response = client.post("/bookings", json=booking("12:30", 30, "Drive back", members=["Bob"], things=["car"]))
+
+    assert response.status_code == 201
+
+
+def test_listing_a_day_returns_the_members_and_things_of_each_booking(client):
+    client.post("/bookings", json=booking("09:00", 30, "Standup", members=["Alice"]))
+    client.post("/bookings", json=booking("12:00", 60, "Drive", members=["Alice", "Bob"], things=["car"]))
+
+    listed = client.get("/bookings", params={"date": "2026-12-24"}).json()
+
+    assert [(b["title"], b["members"], b["things"]) for b in listed] == [
+        ("Standup", ["Alice"], []),
+        ("Drive", ["Alice", "Bob"], ["car"]),
+    ]
+
+
+def test_a_clash_is_found_behind_an_unrelated_overlapping_booking(client):
+    client.post("/bookings", json=booking("12:00", 60, "Alice's hour", members=["Alice"]))
+    client.post("/bookings", json=booking("12:00", 60, "Bob's hour", members=["Bob"]))
+
+    response = client.post("/bookings", json=booking("12:30", 30, "Bob again", members=["Bob"]))
+
+    assert response.status_code == 409
+    assert response.json()["busy"] == ["Bob"]
+    assert response.json()["clashing_booking"]["title"] == "Bob's hour"
+
+
+def test_a_member_and_a_thing_added_straight_to_the_database_can_be_booked(tmp_path):
+    db = tmp_path / "added.db"
+    with TestClient(create_app(db_path=db)):
+        pass
+    with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute(f"INSERT INTO {MEMBERS} (name) VALUES ('Carol')")
+        conn.execute(f"INSERT INTO {THINGS} (name) VALUES ('bike')")
+
+    with TestClient(create_app(db_path=db)) as client:
+        response = client.post("/bookings", json={**LUNCH, "members": ["carol"], "things": ["BIKE"]})
+
+    assert response.status_code == 201
+    assert response.json()["members"] == ["Carol"]
+    assert response.json()["things"] == ["bike"]
+
+
+def test_a_name_removed_or_renamed_by_hand_stays_so_after_a_restart(tmp_path):
+    db = tmp_path / "edited.db"
+    with TestClient(create_app(db_path=db)):
+        pass
+    with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute(f"UPDATE {MEMBERS} SET name = 'Robert' WHERE name = 'Bob'")
+        conn.execute(f"DELETE FROM {THINGS} WHERE name = 'car'")
+
+    with TestClient(create_app(db_path=db)) as restarted:
+        assert restarted.post("/bookings", json={**LUNCH, "members": ["Bob"]}).status_code == 422
+        assert restarted.post("/bookings", json={**LUNCH, "members": ["Robert"]}).status_code == 201
+        later = {**LUNCH, "date": "2026-12-25", "members": ["Alice"], "things": ["car"]}
+        assert restarted.post("/bookings", json=later).status_code == 422
+
+
+def test_the_start_members_and_things_survive_starting_again_on_the_same_database(tmp_path):
+    db = tmp_path / "start.db"
+    with TestClient(create_app(db_path=db)):
+        pass
+
+    with TestClient(create_app(db_path=db)) as restarted:
+        response = restarted.post("/bookings", json={**LUNCH, "members": ["bob"], "things": ["ps5"]})
+
+    assert response.status_code == 201
+    assert response.json()["members"] == ["Bob"]
+    assert response.json()["things"] == ["PS5"]

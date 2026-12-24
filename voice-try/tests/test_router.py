@@ -86,7 +86,8 @@ def test_a_booking_that_is_saved_is_traced_as_a_normal_tool_call(router, monkeyp
     monkeypatch.setattr("voice.langfuse", fake)
     router.queued = [
         completion({"role": "assistant", "content": None, "tool_calls": [BOOKING_CALL]}),
-        {"id": 1, "date": "2026-12-24", "time": "15:00", "title": "Dentist", "duration": 60},
+        {"id": 1, "date": "2026-12-24", "time": "15:00", "title": "Dentist", "duration": 60,
+         "members": ["Alice"], "things": []},
     ]
     router.reply = completion({"role": "assistant", "content": "Booked."})
 

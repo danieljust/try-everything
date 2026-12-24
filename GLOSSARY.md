@@ -5,8 +5,16 @@ Personal bookings that a person dictates to a voice app and that a backend store
 ## Language
 
 **Booking**:
-A titled entry that starts at a date and time and lasts for a Duration, 30 minutes unless set otherwise. It ends by midnight of its own Day, and no two Bookings overlap, though they may touch end to start.
+A titled entry that starts at a date and time and lasts for a Duration, 30 minutes unless set otherwise. It ends by midnight of its own Day. It is for one or more Members. It may also include Things. No Member or Thing can be in two overlapping Bookings, though Bookings may touch end to start.
 _Avoid_: Event, calendar event, appointment, calendar entry
+
+**Member**:
+A person in the family who can be in Bookings.
+_Avoid_: User, account
+
+**Thing**:
+Something the family shares that a Booking can include, such as the car or the PS5.
+_Avoid_: Resource, item, asset
 
 **Duration**:
 How long a Booking lasts. Defaults to 30 minutes, is at least 15 minutes, and can be as long as the rest of its Day. A whole-day Booking is one that starts at midnight and lasts 24 hours.

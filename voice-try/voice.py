@@ -43,6 +43,7 @@ KOKORO_MODEL = Path(__file__).parent / "models" / "kokoro-v1.0.onnx"
 KOKORO_VOICES = Path(__file__).parent / "models" / "voices-v1.0.bin"
 VOICE = "af_heart"
 DEFAULT_BOOKINGS_API_URL = "http://127.0.0.1:8000"  # override with BOOKINGS_API_URL
+DEFAULT_BOOKINGS_MEMBER = "Alice"  # override with BOOKINGS_MEMBER: the member every booking from this app is for
 BOOKINGS_TIMEOUT = 10  # seconds
 SYSTEM_PROMPT = (
     "Your answers are read aloud by a text-to-speech voice. Reply in a few short "
@@ -113,12 +114,13 @@ def rejection_reason(error: urllib.error.HTTPError, body) -> str:
 
 
 def clash_text(body) -> str | None:
-    """The 409 reply names the booking already there, so the model can tell the user what clashed."""
+    """The 409 reply names the booking already there and who or what is busy, so the model can tell the user."""
     try:
         clash = body["clashing_booking"]
+        busy = ", ".join(body["busy"]) or "nobody or nothing named"
         return (
             f"clashes with {clash['title']} at {clash['time']} for {clash['duration']} minutes "
-            f"(id {clash['id']}), so nothing was booked."
+            f"(id {clash['id']}), busy: {busy}, so nothing was booked."
         )
     except (KeyError, TypeError):
         return None
@@ -160,16 +162,31 @@ def bookings_api(path: str, body: dict | None = None):
         raise BookingsError(f"bad address for the bookings service: {base} ({error})") from error
 
 
+def bookings_member() -> str:
+    """The member this app books for: BOOKINGS_MEMBER from the settings, or Alice when it is empty."""
+    return (os.environ.get("BOOKINGS_MEMBER") or "").strip() or DEFAULT_BOOKINGS_MEMBER
+
+
+def join_names(names: list[str]) -> str:
+    """Names for a sentence: "Alice", "Alice and Bob", "Alice, Bob and Carol", or "none"."""
+    if not names:
+        return "none"
+    if len(names) == 1:
+        return names[0]
+    return f"{', '.join(names[:-1])} and {names[-1]}"
+
+
 def add_booking(date: str, time: str, title: str, duration: int | None = None) -> str:
     """Book through the backend, which validates the values. Without a duration it assumes 30 minutes."""
-    body = {"date": date, "time": time, "title": title}
+    body = {"date": date, "time": time, "title": title, "members": [bookings_member()]}
     if duration is not None:
         body["duration"] = duration
     saved = bookings_api("/bookings", body)
     try:
         return (
             f"Booked: {saved['date']} {saved['time']} {saved['title']} "
-            f"({saved['duration']} minutes, id {saved['id']})"
+            f"({saved['duration']} minutes, id {saved['id']}). "
+            f"Members: {join_names(saved['members'])}. Things: {join_names(saved['things'])}."
         )
     except (KeyError, TypeError) as error:
         raise booking_failure("the bookings service sent an unexpected reply", writing=True) from error
@@ -181,7 +198,11 @@ def list_bookings(date: str) -> str:
     try:
         if not isinstance(bookings, list):  # or an odd reply would read as an empty day
             raise TypeError("not a list")
-        entries = [f"{booking['time']} {booking['title']} ({booking['duration']} minutes)" for booking in bookings]
+        entries = [
+            f"{booking['time']} {booking['title']} ({booking['duration']} minutes; "
+            f"members: {join_names(booking['members'])}; things: {join_names(booking['things'])})"
+            for booking in bookings
+        ]
     except (KeyError, TypeError) as error:
         raise BookingsError("the bookings service sent an unexpected reply") from error
     if not entries:
@@ -211,8 +232,9 @@ TOOLS = {
     }),
     "add_booking": (add_booking, {
         "description": (
-            "Create a booking. Give the duration in minutes; 'all day' means time '00:00' and duration 1440. "
-            f"{CONCRETE_DATE}"
+            "Create a booking for this app's own member, set in the settings. It cannot book for other people "
+            "or add things, so say that if asked. Give the duration in minutes; 'all day' means time '00:00' "
+            f"and duration 1440. {CONCRETE_DATE}"
         ),
         "parameters": {
             "type": "object",

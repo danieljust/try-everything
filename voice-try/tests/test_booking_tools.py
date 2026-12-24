@@ -6,7 +6,7 @@ import pytest
 from voice import TOOL_SCHEMAS, TOOLS, run_tool
 
 LUNCH = {"date": "2026-12-24", "time": "12:00", "title": "Lunch with Stefan"}
-LUNCH_SAVED = {"id": 7, "duration": 30, **LUNCH}
+LUNCH_SAVED = {"id": 7, "duration": 30, "members": ["Alice"], "things": [], **LUNCH}
 
 
 def test_booking_posts_to_the_backend_and_reports_what_was_saved(backend):
@@ -14,28 +14,41 @@ def test_booking_posts_to_the_backend_and_reports_what_was_saved(backend):
 
     result = run_tool("add_booking", json.dumps(LUNCH))
 
-    assert backend.requests == [("POST", "/bookings", LUNCH)]
-    assert result == "Booked: 2026-12-24 12:00 Lunch with Stefan (30 minutes, id 7)"
+    assert backend.requests == [("POST", "/bookings", {**LUNCH, "members": ["Alice"]})]
+    assert result == (
+        "Booked: 2026-12-24 12:00 Lunch with Stefan (30 minutes, id 7). Members: Alice. Things: none."
+    )
+
+
+def test_the_reply_to_a_booking_names_its_members_and_things(backend):
+    backend.status = 201
+    backend.reply = {"id": 7, "duration": 30, "members": ["Alice", "Bob"], "things": ["car"], **LUNCH}
+
+    result = run_tool("add_booking", json.dumps(LUNCH))
+
+    assert result == (
+        "Booked: 2026-12-24 12:00 Lunch with Stefan (30 minutes, id 7). Members: Alice and Bob. Things: car."
+    )
 
 
 def test_a_duration_in_minutes_is_sent_to_the_backend(backend):
-    backend.status, backend.reply = 201, {"id": 8, "duration": 60, **LUNCH}
+    backend.status, backend.reply = 201, {"id": 8, "duration": 60, "members": ["Alice"], "things": [], **LUNCH}
     arguments = json.dumps({**LUNCH, "duration": 60})
 
     result = run_tool("add_booking", arguments)
 
-    assert backend.requests == [("POST", "/bookings", {**LUNCH, "duration": 60})]
-    assert result == "Booked: 2026-12-24 12:00 Lunch with Stefan (60 minutes, id 8)"
+    assert backend.requests == [("POST", "/bookings", {**LUNCH, "duration": 60, "members": ["Alice"]})]
+    assert result == "Booked: 2026-12-24 12:00 Lunch with Stefan (60 minutes, id 8). Members: Alice. Things: none."
 
 
 def test_a_whole_day_is_booked_as_midnight_for_1440_minutes(backend):
     whole_day = {"date": "2026-12-24", "time": "00:00", "title": "Travel to Paris", "duration": 1440}
-    backend.status, backend.reply = 201, {"id": 9, **whole_day}
+    backend.status, backend.reply = 201, {"id": 9, "members": ["Alice"], "things": [], **whole_day}
 
     result = run_tool("add_booking", json.dumps(whole_day))
 
-    assert backend.requests == [("POST", "/bookings", whole_day)]
-    assert result == "Booked: 2026-12-24 00:00 Travel to Paris (1440 minutes, id 9)"
+    assert backend.requests == [("POST", "/bookings", {**whole_day, "members": ["Alice"]})]
+    assert result == "Booked: 2026-12-24 00:00 Travel to Paris (1440 minutes, id 9). Members: Alice. Things: none."
 
 
 def test_the_tool_is_named_add_booking_and_the_old_name_is_gone(backend):
@@ -44,6 +57,14 @@ def test_the_tool_is_named_add_booking_and_the_old_name_is_gone(backend):
 
     assert run_tool("add_calendar_event", json.dumps(LUNCH)) == "Error: unknown tool add_calendar_event"
     assert backend.requests == []
+
+
+def test_the_tool_description_says_it_books_for_this_app_only_and_not_things_or_others():
+    (schema,) = [s["function"] for s in TOOL_SCHEMAS if s["function"]["name"] == "add_booking"]
+
+    assert "this app's own member" in schema["description"]
+    assert "cannot" in schema["description"] and "things" in schema["description"]
+    assert "other" in schema["description"]
 
 
 def test_the_tool_description_tells_the_model_about_duration_and_all_day():
@@ -57,14 +78,24 @@ def test_the_tool_description_tells_the_model_about_duration_and_all_day():
 
 def test_listing_asks_the_backend_for_that_day_and_reads_the_bookings_in_order(backend):
     backend.reply = [
-        {"id": 2, "date": "2026-12-24", "time": "09:00", "title": "Standup", "duration": 30},
-        {"id": 1, **LUNCH, "duration": 60},
+        {"id": 2, "date": "2026-12-24", "time": "09:00", "title": "Standup", "duration": 30,
+         "members": ["Alice"], "things": []},
+        {"id": 1, **LUNCH, "duration": 60, "members": ["Alice", "Bob"], "things": ["car", "PS5"]},
     ]
 
     result = run_tool("list_bookings", '{"date": "2026-12-24"}')
 
     assert backend.requests == [("GET", "/bookings?date=2026-12-24", None)]
-    assert result == "Bookings on 2026-12-24: 09:00 Standup (30 minutes); 12:00 Lunch with Stefan (60 minutes)"
+    assert result == (
+        "Bookings on 2026-12-24: 09:00 Standup (30 minutes; members: Alice; things: none); "
+        "12:00 Lunch with Stefan (60 minutes; members: Alice and Bob; things: car and PS5)"
+    )
+
+
+def test_a_listing_reply_without_members_and_things_is_an_error(backend):
+    backend.reply = [{"id": 1, **LUNCH, "duration": 60}]
+
+    assert run_tool(*CALLS[1]).startswith("Error:")
 
 
 def test_listing_an_empty_day_says_so(backend):
@@ -89,20 +120,28 @@ def test_a_rejected_request_is_reported_with_the_backends_reason(backend, tool, 
 def test_a_booking_that_clashes_is_returned_as_text_naming_the_clashing_booking(backend):
     backend.status = 409
     backend.reply = {
-        "detail": "This overlaps an existing booking.",
-        "clashing_booking": {"id": 3, "time": "11:30", "duration": 60, "title": "Dentist"},
+        "detail": "A member or thing you asked for is busy in an overlapping booking.",
+        "clashing_booking": {
+            "id": 3, "time": "11:30", "duration": 60, "title": "Dentist", "members": ["Alice"], "things": ["car"],
+        },
+        "busy": ["Alice", "car"],
     }
 
     result = run_tool("add_booking", json.dumps(LUNCH))
 
-    assert result == "Error: clashes with Dentist at 11:30 for 60 minutes (id 3), so nothing was booked."
+    assert result == (
+        "Error: clashes with Dentist at 11:30 for 60 minutes (id 3), busy: Alice, car, so nothing was booked."
+    )
 
 
 def test_a_clash_is_not_retried(backend):
     backend.status = 409
     backend.reply = {
-        "detail": "This overlaps an existing booking.",
-        "clashing_booking": {"id": 3, "time": "11:30", "duration": 60, "title": "Dentist"},
+        "detail": "A member or thing you asked for is busy in an overlapping booking.",
+        "clashing_booking": {
+            "id": 3, "time": "11:30", "duration": 60, "title": "Dentist", "members": ["Alice"], "things": [],
+        },
+        "busy": ["Alice"],
     }
 
     run_tool("add_booking", json.dumps(LUNCH))
@@ -191,3 +230,58 @@ def test_an_unexpected_reply_is_an_error_not_a_crash(backend):
     backend.status, backend.reply = 201, {"something": "else"}
 
     assert run_tool("add_booking", json.dumps(LUNCH)).startswith("Error:")
+
+
+# The member a booking is made for comes from the BOOKINGS_MEMBER setting, not from the model.
+
+
+def test_a_booking_is_made_for_alice_when_no_member_is_set(backend):
+    backend.status, backend.reply = 201, LUNCH_SAVED
+
+    run_tool("add_booking", json.dumps(LUNCH))
+
+    assert backend.requests[0][2]["members"] == ["Alice"]
+
+
+def test_a_booking_is_made_for_the_member_named_in_the_setting(backend, monkeypatch):
+    monkeypatch.setenv("BOOKINGS_MEMBER", "Bob")
+    backend.status, backend.reply = 201, {"id": 7, "duration": 30, **LUNCH, "members": ["Bob"]}
+
+    run_tool("add_booking", json.dumps(LUNCH))
+
+    assert backend.requests[0][2]["members"] == ["Bob"]
+
+
+def test_an_empty_member_setting_means_alice(backend, monkeypatch):
+    monkeypatch.setenv("BOOKINGS_MEMBER", "")
+    backend.status, backend.reply = 201, LUNCH_SAVED
+
+    run_tool("add_booking", json.dumps(LUNCH))
+
+    assert backend.requests[0][2]["members"] == ["Alice"]
+
+
+def test_the_member_setting_is_read_when_each_booking_is_made(backend, monkeypatch):
+    backend.status, backend.reply = 201, LUNCH_SAVED
+
+    run_tool("add_booking", json.dumps(LUNCH))
+    monkeypatch.setenv("BOOKINGS_MEMBER", "Bob")
+    run_tool("add_booking", json.dumps(LUNCH))
+
+    assert [body["members"] for _, _, body in backend.requests] == [["Alice"], ["Bob"]]
+
+
+def test_the_booking_tool_still_takes_no_member_argument():
+    (schema,) = [s["function"] for s in TOOL_SCHEMAS if s["function"]["name"] == "add_booking"]
+
+    assert set(schema["parameters"]["properties"]) == {"date", "time", "title", "duration"}
+
+
+def test_a_member_the_backend_does_not_know_is_reported(backend, monkeypatch):
+    monkeypatch.setenv("BOOKINGS_MEMBER", "Carol")
+    backend.status = 422
+    backend.reply = {"detail": [{"type": "value_error", "loc": ["body", "members"], "msg": "unknown member: Carol"}]}
+
+    result = run_tool("add_booking", json.dumps(LUNCH))
+
+    assert result == "Error: the bookings service rejected the request (422): members: unknown member: Carol"
