@@ -1,51 +1,187 @@
+/* Admin panel. The same colour tokens and controls as the week view (week.css). */
+
+:root {
+  color-scheme: light dark;
+  --ground: #f3f4f7;
+  --surface: #ffffff;
+  --sunken: #eef0f4;
+  --ink: #1b1d22;
+  --muted: #5a5f6b;
+  --line: #dfe2e8;
+  --field-line: #8b919e;
+  --accent: #0a5fc2;
+  --accent-ink: #ffffff;
+  --accent-text: #0a55ae;
+  --danger: #a8232b;
+  --warn-ink: #7a4200;
+  --warn-ground: #fff1da;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ground: #121317;
+    --surface: #1b1d23;
+    --sunken: #242730;
+    --ink: #eceef2;
+    --muted: #a7adba;
+    --line: #30343e;
+    --field-line: #6d7483;
+    --accent: #6cb0ff;
+    --accent-ink: #08182d;
+    --accent-text: #8cc2ff;
+    --danger: #ff9a9a;
+    --warn-ink: #ffd59a;
+    --warn-ground: #3a2a10;
+  }
+}
+
+[hidden] {
+  display: none !important;
+}
+
+* {
+  box-sizing: border-box;
+}
+
 body {
-  font-family: system-ui, sans-serif;
   max-width: 40rem;
-  margin: 1.5rem auto;
-  padding: 0 1rem;
-  color: #1d1d1f;
+  margin: 0 auto;
+  padding: 16px 12px 32px;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  line-height: 1.4;
+  color: var(--ink);
+  background: var(--ground);
+  overflow-wrap: anywhere;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+h1 {
+  font-size: 1.375rem;
+  margin: 0 0 12px;
+}
+
+h2 {
+  font-size: 1.0625rem;
+  margin: 24px 0 8px;
 }
 
 .warning {
-  color: #8a4b00;
-  background: #fff4e0;
-  padding: 0.5rem 0.75rem;
-  border-radius: 6px;
+  color: var(--warn-ink);
+  background: var(--warn-ground);
+  padding: 8px 12px;
+  border-radius: 8px;
+  font-size: 0.875rem;
+}
+
+form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 8px;
 }
 
 label {
   display: block;
-  margin: 0.5rem 0;
+  flex: 1 1 12rem;
+  font-size: 0.875rem;
+  font-weight: 600;
 }
 
 input {
-  margin-left: 0.25rem;
-  padding: 0.3rem;
+  display: block;
+  width: 100%;
+  min-height: 42px;
+  margin-top: 4px;
+  padding: 8px 10px;
+  font: inherit;
+  font-size: 1rem;
+  font-weight: 400;
+  color: var(--ink);
+  background: var(--surface);
+  border: 1px solid var(--field-line);
+  border-radius: 8px;
 }
 
 button {
-  margin-left: 0.25rem;
-  padding: 0.3rem 0.6rem;
+  min-height: 40px;
+  padding: 6px 14px;
+  font: inherit;
+  font-size: 0.9375rem;
+  font-weight: 600;
+  color: var(--accent-text);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+button:hover {
+  background: var(--sunken);
+}
+
+button[type=submit] {
+  min-height: 42px;
+  color: var(--accent-ink);
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+button[type=submit]:hover {
+  background: var(--accent);
+  filter: brightness(1.1);
+}
+
+button.danger {
+  color: var(--danger);
 }
 
 ul {
   list-style: none;
-  padding: 0;
+  padding: 0 12px;
+  margin: 12px 0 0;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+
+ul:empty {
+  display: none;
 }
 
 li {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 0.5rem;
-  padding: 0.35rem 0;
-  border-bottom: 1px solid #e5e5ea;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 8px 0;
+}
+
+li + li {
+  border-top: 1px solid var(--line);
 }
 
 li .name {
-  flex: 1;
+  flex: 1 1 6rem;
+  font-weight: 600;
 }
 
 li .note {
-  color: #6e6e73;
-  font-size: 0.9em;
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
+/* On a phone the name has its own line, so a row's buttons stay together. */
+@media (max-width: 479px) {
+  li {
+    justify-content: flex-start;
+  }
+
+  li .name {
+    flex-basis: calc(100% - 5rem);
+  }
 }

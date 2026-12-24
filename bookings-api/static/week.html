@@ -36,6 +36,27 @@
       <label class="only-mine"><input type="checkbox" id="only-mine"> Only mine</label>
     </section>
 
+    <section id="new-section" hidden>
+      <form id="new-booking">
+        <h2>New booking</h2>
+        <label>Date <input type="date" name="date" required></label>
+        <label>Time <input type="time" name="time" required></label>
+        <label class="inline"><input type="checkbox" name="whole_day"> Whole day</label>
+        <label>Duration (minutes) <input type="number" name="duration" value="30"></label>
+        <label>Title <input name="title" maxlength="200" required></label>
+        <fieldset>
+          <legend>Members</legend>
+          <div class="choices" data-kind="members"></div>
+        </fieldset>
+        <fieldset>
+          <legend>Things</legend>
+          <div class="choices" data-kind="things"></div>
+        </fieldset>
+        <button type="submit">Book</button>
+        <p class="form-message" role="status"></p>
+      </form>
+    </section>
+
     <section id="command-section" aria-labelledby="command-title">
       <h2 id="command-title">Ask the agent</h2>
       <form id="command-form">
@@ -64,27 +85,6 @@
       <summary>Notices <span id="notices-count">0 unread</span></summary>
       <ul id="notice-list"></ul>
     </details>
-
-    <section id="new-section" hidden>
-      <form id="new-booking">
-        <h2>New booking</h2>
-        <label>Date <input type="date" name="date" required></label>
-        <label>Time <input type="time" name="time" required></label>
-        <label class="inline"><input type="checkbox" name="whole_day"> Whole day</label>
-        <label>Duration (minutes) <input type="number" name="duration" value="30"></label>
-        <label>Title <input name="title" maxlength="200" required></label>
-        <fieldset>
-          <legend>Members</legend>
-          <div class="choices" data-kind="members"></div>
-        </fieldset>
-        <fieldset>
-          <legend>Things</legend>
-          <div class="choices" data-kind="things"></div>
-        </fieldset>
-        <button type="submit">Book</button>
-        <p class="form-message" role="status"></p>
-      </form>
-    </section>
   </div>
 
   <script src="/week.js"></script>

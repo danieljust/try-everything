@@ -337,6 +337,11 @@ function renderWeek() {
     section.dataset.date = dayKey(day.date);
     section.append(el("h2", null, longDate(day.date)));
     const shown = day.bookings.filter((booking) => !state.onlyMine || booking.members.includes(state.me));
+    if (dayKey(day.date) === dayKey(new Date())) {
+      section.classList.add("today");
+      section.setAttribute("aria-current", "date");
+    }
+    if (shown.length === 0) section.classList.add("free");
     const list = el("ul", "bookings");
     for (const booking of shown) list.append(bookingItem(booking));
     section.append(list);
@@ -375,6 +380,7 @@ function bookingItem(booking) {
       editForm.hidden = false;
     });
     const cancel = button("Cancel booking", () => cancelBooking(booking, itemMessage, cancel));
+    cancel.className = "danger";
     actions.append(edit, cancel);
   }
   if (amMember) {
