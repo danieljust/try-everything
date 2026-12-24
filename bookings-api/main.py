@@ -1,14 +1,21 @@
-"""Bookings backend: create a booking, list a day's bookings."""
+"""Bookings backend: sign in with a PIN, create a booking, list a day's bookings."""
 
 import contextlib
 import datetime
+import hashlib
+import hmac
+import math
 import os
+import secrets
 import sqlite3
+import threading
+import time
 import unicodedata
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Callable, NamedTuple
 
-from fastapi import FastAPI, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -20,6 +27,13 @@ DEFAULT_DURATION = 30  # minutes
 MINUTES_PER_DAY = 24 * 60
 START_MEMBERS = ["Alice", "Bob"]  # put in a table only while that table is empty, so later edits stay
 START_THINGS = ["car", "PS5"]
+DEFAULT_PIN = "1234"  # local development only: start Members get it while they have no PIN
+SESSION_COOKIE = "bookings_session"
+SESSION_MAX_AGE = 365 * 24 * 60 * 60  # seconds; the cookie outlasts a browser restart
+PIN_FAILURES_ALLOWED = 5  # wrong PINs per Member within the window before a lock
+PIN_WINDOW = 300  # seconds
+PIN_LOCK = 300  # seconds
+SCRYPT = {"n": 2**14, "r": 8, "p": 1, "dklen": 32}
 
 
 def real_calendar_date(value: str) -> str:
@@ -74,6 +88,45 @@ Name = Annotated[
     AfterValidator(visible_text),
 ]
 
+Pin = Annotated[str, Field(pattern=r"^[0-9]{4,8}$", description="4 to 8 digits")]
+
+
+def hash_pin(pin: str, salt: bytes) -> str:
+    return hashlib.scrypt(pin.encode(), salt=salt, **SCRYPT).hex()
+
+
+def pin_matches(pin: str, salt_hex: str, digest_hex: str) -> bool:
+    return hmac.compare_digest(hash_pin(pin, bytes.fromhex(salt_hex)), digest_hex)
+
+
+def token_digest(token: str) -> str:
+    """Tokens are random and long, so a plain SHA-256 is enough to keep them out of the database."""
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+# Spent on an unknown Member too, so a wrong name takes as long as a wrong PIN.
+DUMMY_SALT = "00" * 16
+DUMMY_DIGEST = hash_pin("0000", bytes.fromhex(DUMMY_SALT))
+
+
+class Login(BaseModel):
+    member: Name
+    pin: Pin
+
+
+class SignedIn(BaseModel):
+    member: str
+    token: str
+
+
+class Me(BaseModel):
+    member: str
+
+
+class Member(NamedTuple):
+    id: int
+    name: str
+
 
 class NewBooking(BaseModel):
     date: Date
@@ -100,6 +153,7 @@ class Booking(BaseModel):
     duration: int
     members: list[str]
     things: list[str]
+    made_by: str
 
 
 class ClashingBooking(BaseModel):
@@ -109,6 +163,7 @@ class ClashingBooking(BaseModel):
     title: str
     members: list[str]
     things: list[str]
+    made_by: str
 
 
 class Clash(BaseModel):
@@ -119,9 +174,20 @@ class Clash(BaseModel):
     busy: list[str]
 
 
-def create_app(db_path: Path | str | None = None) -> FastAPI:
+@dataclass
+class PinFailures:
+    """Wrong PINs for one Member: when the count started, how many, and until when a lock lasts."""
+
+    window_start: float
+    count: int = 0
+    locked_until: float | None = None
+
+
+def create_app(db_path: Path | str | None = None, clock: Callable[[], float] = time.monotonic) -> FastAPI:
     db_path = Path(db_path or os.environ.get("BOOKINGS_DB") or DEFAULT_DB)
     db_path.parent.mkdir(parents=True, exist_ok=True)
+    failures: dict[str, PinFailures] = {}  # in memory: a restart clears the locks
+    failures_lock = threading.Lock()
 
     @contextlib.contextmanager
     def connect():
@@ -135,13 +201,22 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
         db.execute(
             "CREATE TABLE IF NOT EXISTS bookings ("
             "id INTEGER PRIMARY KEY AUTOINCREMENT, date TEXT NOT NULL, "
-            "time TEXT NOT NULL, title TEXT NOT NULL, duration INTEGER NOT NULL)"
+            "time TEXT NOT NULL, title TEXT NOT NULL, duration INTEGER NOT NULL, "
+            "made_by_id INTEGER NOT NULL REFERENCES members(id))"
         )
-        for table in (MEMBERS, THINGS):
-            db.execute(
-                f"CREATE TABLE IF NOT EXISTS {table} ("
-                "id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE COLLATE NOCASE)"
-            )
+        db.execute(
+            f"CREATE TABLE IF NOT EXISTS {MEMBERS} ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE COLLATE NOCASE, "
+            "pin_salt TEXT, pin_hash TEXT)"  # no PIN until one is set: pin_hash is NULL
+        )
+        db.execute(
+            f"CREATE TABLE IF NOT EXISTS {THINGS} ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE COLLATE NOCASE)"
+        )
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS sessions ("
+            "token_hash TEXT PRIMARY KEY, member_id INTEGER NOT NULL REFERENCES members(id))"
+        )
         for link in (BOOKING_MEMBERS, BOOKING_THINGS):
             db.execute(
                 f"CREATE TABLE IF NOT EXISTS {link} ("
@@ -151,6 +226,14 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
         for table, names in ((MEMBERS, START_MEMBERS), (THINGS, START_THINGS)):
             if db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() is None:
                 db.executemany(f"INSERT INTO {table} (name) VALUES (?)", [(name,) for name in names])
+        for name in START_MEMBERS:  # a start Member gets the default PIN only while it has none
+            row = db.execute("SELECT pin_hash FROM members WHERE name = ?", (name,)).fetchone()
+            if row is not None and row["pin_hash"] is None:
+                salt = secrets.token_bytes(16)
+                db.execute(
+                    "UPDATE members SET pin_salt = ?, pin_hash = ? WHERE name = ?",
+                    (salt.hex(), hash_pin(DEFAULT_PIN, salt), name),
+                )
 
     app = FastAPI(title="Bookings")
     origins = os.environ.get("CORS_ORIGINS", DEFAULT_CORS_ORIGINS)
@@ -158,8 +241,103 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
         CORSMiddleware,
         allow_origins=[o.strip() for o in origins.split(",") if o.strip()],
         allow_methods=["GET", "POST"],
-        allow_headers=["Content-Type"],
+        allow_headers=["Content-Type", "Authorization"],
+        allow_credentials=True,
     )
+
+    def presented_token(request: Request) -> str | None:
+        """The bearer token if one is sent, else the session cookie."""
+        scheme, _, value = request.headers.get("authorization", "").partition(" ")
+        if scheme.lower() == "bearer" and value.strip():
+            return value.strip()
+        return request.cookies.get(SESSION_COOKIE) or None
+
+    def signed_in(request: Request) -> Member:
+        """Every booking route depends on this: no valid session, no access."""
+        token = presented_token(request)
+        row = None
+        if token:
+            with connect() as db:
+                row = db.execute(
+                    "SELECT m.id, m.name FROM sessions s JOIN members m ON m.id = s.member_id "
+                    "WHERE s.token_hash = ?",
+                    (token_digest(token),),
+                ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=401, detail="Sign in first.", headers={"WWW-Authenticate": "Bearer"})
+        return Member(row["id"], row["name"])
+
+    def seconds_locked(key: str, now: float) -> int:
+        with failures_lock:
+            state = failures.get(key)
+            if state is None or state.locked_until is None or now >= state.locked_until:
+                return 0
+            return math.ceil(state.locked_until - now)
+
+    def record_failure(key: str, now: float) -> None:
+        with failures_lock:
+            state = failures.get(key)
+            if state is None or now - state.window_start >= PIN_WINDOW or (
+                state.locked_until is not None and now >= state.locked_until
+            ):
+                state = PinFailures(window_start=now)
+            state.count += 1
+            if state.count >= PIN_FAILURES_ALLOWED:
+                state.locked_until = now + PIN_LOCK
+            failures[key] = state
+
+    @app.post("/login", response_model=SignedIn, responses={
+        401: {"description": "Wrong member or PIN."},
+        429: {"description": "Too many wrong PINs for this member; wait and try again."},
+    })
+    def login(login: Login, request: Request, response: Response) -> SignedIn | JSONResponse:
+        key = login.member.casefold()
+        now = clock()
+        locked_for = seconds_locked(key, now)
+        if locked_for:
+            return JSONResponse(
+                status_code=429,
+                content={"detail": "Too many wrong PINs. Wait a few minutes and try again."},
+                headers={"Retry-After": str(locked_for)},
+            )
+        with connect() as db:
+            row = db.execute(
+                "SELECT id, name, pin_salt, pin_hash FROM members WHERE name = ?", (login.member,)
+            ).fetchone()
+        if row is not None and row["pin_hash"] is not None:
+            matched = pin_matches(login.pin, row["pin_salt"], row["pin_hash"])
+        else:
+            pin_matches(login.pin, DUMMY_SALT, DUMMY_DIGEST)  # same work, then refuse
+            matched = False
+        if not matched:
+            record_failure(key, now)
+            return JSONResponse(status_code=401, content={"detail": "Wrong member or PIN."})
+
+        with failures_lock:
+            failures.pop(key, None)
+        token = secrets.token_urlsafe(32)
+        with connect() as db:
+            db.execute("INSERT INTO sessions (token_hash, member_id) VALUES (?, ?)", (token_digest(token), row["id"]))
+        response.set_cookie(
+            SESSION_COOKIE, token, max_age=SESSION_MAX_AGE, httponly=True, samesite="lax",
+            secure=request.url.scheme == "https",
+        )
+        return SignedIn(member=row["name"], token=token)
+
+    @app.post("/logout", status_code=204)
+    def logout(request: Request) -> Response:
+        token = presented_token(request)
+        if token:
+            with connect() as db:
+                db.execute("DELETE FROM sessions WHERE token_hash = ?", (token_digest(token),))
+        reply = Response(status_code=204)
+        reply.delete_cookie(SESSION_COOKIE, path="/", httponly=True, samesite="lax",
+                            secure=request.url.scheme == "https")
+        return reply
+
+    @app.get("/me")
+    def me(member: Member = Depends(signed_in)) -> Me:
+        return Me(member=member.name)
 
     @app.exception_handler(RequestValidationError)
     def invalid_request(request, error: RequestValidationError):
@@ -171,9 +349,12 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
         "/bookings",
         status_code=201,
         response_model=Booking,
-        responses={409: {"model": Clash, "description": "A shared member or thing is busy in an overlapping booking."}},
+        responses={
+            401: {"description": "Not signed in."},
+            409: {"model": Clash, "description": "A shared member or thing is busy in an overlapping booking."},
+        },
     )
-    def create_booking(booking: NewBooking) -> Booking | JSONResponse:
+    def create_booking(booking: NewBooking, maker: Member = Depends(signed_in)) -> Booking | JSONResponse:
         start = minutes_of(booking.time)
         with connect() as db:
             db.execute("BEGIN IMMEDIATE")  # the clash check and the insert see the same bookings
@@ -185,7 +366,8 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
                 return unknown_name("things", unknown)
 
             existing = db.execute(
-                "SELECT id, time, duration, title FROM bookings WHERE date = ? ORDER BY time, id",
+                "SELECT b.id, b.time, b.duration, b.title, m.name AS made_by FROM bookings b "
+                "JOIN members m ON m.id = b.made_by_id WHERE b.date = ? ORDER BY b.time, b.id",
                 (booking.date,),
             ).fetchall()
             for other in existing:
@@ -198,6 +380,7 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
                         clash = ClashingBooking(
                             id=other["id"], time=other["time"], duration=other["duration"], title=other["title"],
                             members=list(other_members.values()), things=list(other_things.values()),
+                            made_by=other["made_by"],
                         )
                         return JSONResponse(status_code=409, content=Clash(
                             detail="A member or thing you asked for is busy in an overlapping booking.",
@@ -205,8 +388,8 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
                         ).model_dump())
 
             cursor = db.execute(
-                "INSERT INTO bookings (date, time, title, duration) VALUES (?, ?, ?, ?)",
-                (booking.date, booking.time, booking.title, booking.duration),
+                "INSERT INTO bookings (date, time, title, duration, made_by_id) VALUES (?, ?, ?, ?, ?)",
+                (booking.date, booking.time, booking.title, booking.duration, maker.id),
             )
             booking_id = cursor.lastrowid
             db.executemany(
@@ -219,20 +402,22 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
             )
         return Booking(
             id=booking_id, date=booking.date, time=booking.time, title=booking.title, duration=booking.duration,
-            members=list(member_ids.values()), things=list(thing_ids.values()),
+            members=list(member_ids.values()), things=list(thing_ids.values()), made_by=maker.name,
         )
 
     @app.get("/bookings")
-    def list_bookings(date: Annotated[Date, Query()]) -> list[Booking]:
+    def list_bookings(date: Annotated[Date, Query()], _: Member = Depends(signed_in)) -> list[Booking]:
         with connect() as db:
             rows = db.execute(
-                "SELECT id, date, time, title, duration FROM bookings WHERE date = ? ORDER BY time, id", (date,)
+                "SELECT b.id, b.date, b.time, b.title, b.duration, m.name AS made_by FROM bookings b "
+                "JOIN members m ON m.id = b.made_by_id WHERE b.date = ? ORDER BY b.time, b.id",
+                (date,),
             ).fetchall()
             bookings = []
             for row in rows:
                 members, things = attached(db, row["id"])
                 bookings.append(Booking(
-                    **{key: row[key] for key in ("id", "date", "time", "title", "duration")},
+                    **{key: row[key] for key in ("id", "date", "time", "title", "duration", "made_by")},
                     members=list(members.values()), things=list(things.values()),
                 ))
         return bookings
