@@ -41,8 +41,13 @@
       <form id="command-form">
         <label>Command <textarea name="text" rows="2" maxlength="500" required
           placeholder="For example: lunch with Bob at noon on Friday"></textarea></label>
-        <button type="submit" id="command-send">Send</button>
+        <div class="command-row">
+          <button type="submit" id="command-send">Send</button>
+          <button type="button" id="talk" aria-pressed="false">Talk</button>
+          <button type="button" id="mute-replies" aria-pressed="false">Mute replies</button>
+        </div>
       </form>
+      <p id="speech-note" hidden>Replies are shown only: no local voice reads them.</p>
       <p id="command-reply" role="status" aria-live="polite"></p>
       <div id="command-proposal" hidden>
         <p id="command-understood"></p>

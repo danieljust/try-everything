@@ -82,7 +82,7 @@ def clock():
 
 @pytest.fixture
 def app_client(tmp_path, stand_in, clock):
-    with TestClient(create_app(db_path=tmp_path / "commands.db", clock=clock, router=stand_in)) as test_client:
+    with TestClient(create_app(db_path=tmp_path / "commands.db", clock=clock, router=stand_in), client=("127.0.0.1", 50000)) as test_client:
         yield test_client
 
 
@@ -558,7 +558,7 @@ def test_privacy_no_member_name_reaches_the_router_or_langfuse(tmp_path, monkeyp
             traced.append(json.dumps({"input": input, "output": output}, ensure_ascii=False))
 
     try:
-        with TestClient(create_app(db_path=tmp_path / "privacy.db", tracer=FakeLangfuse())) as client:
+        with TestClient(create_app(db_path=tmp_path / "privacy.db", tracer=FakeLangfuse()), client=("127.0.0.1", 50000)) as client:
             admin = client.post("/admin/login", json={"username": "admin", "password": "admin"})
             assert admin.status_code == 200
             carla = client.post("/admin/api/members", json={"name": "Carla"})

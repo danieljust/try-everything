@@ -279,3 +279,26 @@ legend {
   gap: 8px;
   margin: 0;
 }
+
+/* Talk and the reply voice: Send, Talk and Mute replies share one row; the note sits under the box when no voice reads. */
+.command-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0;
+}
+
+.command-row button {
+  margin: 0;
+}
+
+#talk[aria-pressed="true"] {
+  font-weight: 600;
+  border-color: #1c1c1e;
+}
+
+#speech-note {
+  color: #6e6e73;
+  font-size: 0.9em;
+  margin: 0;
+}
