@@ -182,7 +182,7 @@ Dates and times are plain local values: no timezone. Callers turn "next Friday" 
 
 Send any of `date`, `time`, `duration`, `title`, `members` and `things`. Fields left out keep their values. The booking as it would be after the change follows the same rules as a new one: the field rules, the midnight rule, at least one Member, and the overlap rule. The booking's own current time never clashes with its new time. A clash returns the same `409` as a create, and nothing changes. A value that breaks a rule returns `422`, and nothing changes. A change that sets a field to `null` is a `422`.
 
-Only a Member of the booking, or the Member who made it, may change it. Anyone else gets `403`. An unknown `id` returns `404`, and no sign-in returns `401`. `made_by` never changes. The response is the booking, as the `POST` returns it.
+Only a Member of the booking, or the Member who made it, may change it. Anyone else gets `403`. An unknown `id` returns `404`, and no sign-in returns `401`. A field that is not one of the six above, such as `made_by`, returns `422`, and so does an `id` that is below `1` or above `9223372036854775807`. `made_by` never changes. The response is the booking, as the `POST` returns it.
 
 ```bash
 curl -s -b .cookies.txt -X PATCH http://127.0.0.1:8000/bookings/1 \
@@ -198,15 +198,11 @@ Returns `200`:
 
 ### `DELETE /bookings/{id}`
 
-Cancels the booking for everyone. Same permissions and errors as `PATCH`. Returns `204` with no body. Cancelling it again returns `404`.
-
-```bash
-curl -s -b .cookies.txt -X DELETE http://127.0.0.1:8000/bookings/2
-```
+Cancels the booking for everyone. Same permissions and errors as `PATCH`. Returns `204` with no body. Cancelling it again returns `404`. The walkthrough at the end of this section cancels a booking.
 
 ### `POST /bookings/{id}/drop-out`
 
-The signed-in Member leaves the booking, and it stays for the other Members. If the last Member leaves, the booking is cancelled. Returns `204` with no body. Only a Member of the booking may drop out: anyone else gets `403`, including the Member who made it if they are not in it. Once a Member has dropped out, they can no longer change the booking.
+The signed-in Member leaves the booking, and it stays for the other Members. If the last Member leaves, the booking is cancelled. Returns `204` with no body. Only a Member of the booking may drop out: anyone else gets `403`, including the Member who made it if they are not in it. Once a Member has dropped out, they can no longer change the booking, unless they made it: the maker can always change it.
 
 ```bash
 curl -s -b .cookies.txt -X POST http://127.0.0.1:8000/bookings/2/drop-out
@@ -214,7 +210,7 @@ curl -s -b .cookies.txt -X POST http://127.0.0.1:8000/bookings/2/drop-out
 
 ### Notices: `GET /notices` and `POST /notices/read`
 
-When a booking is made, changed, cancelled or left, each Member it affects gets a notice, except the Member who acted. A change affects the Members it had before it and the Members it has after it. A change that changes nothing, and a request that is refused, creates no notice. A notice names who did what, the title, the date and the time.
+When a booking is made, changed, cancelled or left, each Member it affects gets a notice, except the Member who acted. A change affects the Members it had before it and the Members it has after it. The Member who made the booking is also told of a change, a cancellation or a drop-out, even when they are not in it. A Member who was removed is told so, and one who was added is told that too. A change that moves the booking names its old date and time. A change that changes nothing, and a request that is refused, creates no notice. A notice names who did what, the title, the date and the time.
 
 `GET /notices` lists the signed-in Member's notices, newest first, as `{id, text, created_at, read}`:
 
@@ -232,7 +228,14 @@ curl -s -o /dev/null -w "%{http_code}\n" -b .cookies.txt -X POST http://127.0.0.
 
 ### Trying the changes in order
 
-These examples continue from the ones above, with the lunch (`id` 1) and the Lisbon trip (`id` 2) booked. They sign in Bob too, with a token, so the cookie jar stays Alice's.
+These run after the lunch (`id` 1) and the Lisbon trip (`id` 2) above, in this order, from a fresh database. Bob signs in with a token so that the cookie jar stays Alice's. Alice changes the lunch, and Bob is told of it:
+
+```bash
+curl -s -b .cookies.txt -X PATCH http://127.0.0.1:8000/bookings/1 \
+  -H "Content-Type: application/json" -d '{"time": "13:00", "duration": 60}'
+```
+
+Returns the lunch at `13:00` for 60 minutes. Then Bob signs in and reads his notices:
 
 ```bash
 BOB_TOKEN=$(curl -s -X POST http://127.0.0.1:8000/login -H "Content-Type: application/json" \
@@ -240,15 +243,13 @@ BOB_TOKEN=$(curl -s -X POST http://127.0.0.1:8000/login -H "Content-Type: applic
 curl -s -H "Authorization: Bearer $BOB_TOKEN" "http://127.0.0.1:8000/notices"
 ```
 
-Bob's notices, newest first. The `created_at` values are the server's clock in UTC:
-
 ```json
-[{"id": 3, "text": "Alice changed 'Lunch with Stefan' on 2026-12-24 at 13:00.", "created_at": "2026-12-24T03:17:31+00:00", "read": false},
- {"id": 2, "text": "Alice booked 'Trip to Lisbon' on 2026-12-31 at 00:00.", "created_at": "2026-12-24T03:17:31+00:00", "read": false},
- {"id": 1, "text": "Alice booked 'Lunch with Stefan' on 2026-12-24 at 12:00.", "created_at": "2026-12-24T03:17:31+00:00", "read": false}]
+[{"id": 3, "text": "Alice moved 'Lunch with Stefan' on 2026-12-24 at 13:00 from 2026-12-24 at 12:00.", "created_at": "2026-12-24T03:28:11+00:00", "read": false},
+ {"id": 2, "text": "Alice booked 'Trip to Lisbon' on 2026-12-31 at 00:00.", "created_at": "2026-12-24T03:28:11+00:00", "read": false},
+ {"id": 1, "text": "Alice booked 'Lunch with Stefan' on 2026-12-24 at 12:00.", "created_at": "2026-12-24T03:28:11+00:00", "read": false}]
 ```
 
-Then Bob marks the changed lunch notice (`id` 3) as read, and drops out of the Lisbon trip. Each returns `204`:
+The `created_at` values are the server's clock in UTC. Bob marks the changed lunch (`id` 3) as read, then drops out of the Lisbon trip. Each returns `204`:
 
 ```bash
 curl -s -o /dev/null -w "%{http_code}\n" -X POST http://127.0.0.1:8000/notices/read \
@@ -257,7 +258,7 @@ curl -s -o /dev/null -w "%{http_code}\n" -X POST http://127.0.0.1:8000/bookings/
   -H "Authorization: Bearer $BOB_TOKEN"
 ```
 
-Bob is no longer in the Lisbon trip, so he cannot cancel it. He gets `403`. Alice still holds it, so she can cancel it and gets `204`. The day is then empty:
+Bob is no longer in the Lisbon trip, so he cannot cancel it: he gets `403`. Alice made it, so she can, and she gets `204`. The day is then empty:
 
 ```bash
 curl -s -o /dev/null -w "%{http_code}\n" -X DELETE http://127.0.0.1:8000/bookings/2 -H "Authorization: Bearer $BOB_TOKEN"
@@ -265,7 +266,24 @@ curl -s -o /dev/null -w "%{http_code}\n" -b .cookies.txt -X DELETE http://127.0.
 curl -s -b .cookies.txt "http://127.0.0.1:8000/bookings?date=2026-12-31"
 ```
 
-The first prints `403`, the second `204`, and the last `[]`. Alice then sees that Bob left the trip before it was cancelled, in her notices.
+The three lines print `403`, `204` and `[]`. Alice, as maker, was told when Bob dropped out. Bob, who had left, was not told that she cancelled:
+
+```bash
+curl -s -b .cookies.txt "http://127.0.0.1:8000/notices"
+```
+
+```json
+[{"id": 4, "text": "Bob dropped out of 'Trip to Lisbon' on 2026-12-31 at 00:00.", "created_at": "2026-12-24T03:28:11+00:00", "read": false}]
+```
+
+Finally, the lists for the web UI:
+
+```bash
+curl -s -b .cookies.txt "http://127.0.0.1:8000/members"
+curl -s -b .cookies.txt "http://127.0.0.1:8000/things"
+```
+
+Return `["Alice", "Bob"]` and `["car", "PS5"]`.
 
 ## Seed script
 

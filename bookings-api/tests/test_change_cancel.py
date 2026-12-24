@@ -1,10 +1,13 @@
 """Change, cancel, drop out, notices, and the member and thing lists. Tested through the HTTP API."""
 
+import contextlib
+import sqlite3
 import threading
 
 import pytest
 from fastapi.testclient import TestClient
 
+import main
 from main import create_app
 
 DAY = "2026-12-24"
@@ -199,14 +202,15 @@ def test_a_member_can_change_a_booking_made_by_someone_else(alice, bob):
     assert reply.json()["made_by"] == "Alice"
 
 
-def test_made_by_never_changes(alice, bob):
+def test_made_by_cannot_be_sent_and_never_changes(alice, bob):
     booking_id = make(alice, members=["Bob"])
 
     reply = bob.patch(f"/bookings/{booking_id}", json={"title": "Dentist", "made_by": "Bob"})
 
-    assert reply.status_code == 200
-    assert reply.json()["made_by"] == "Alice"
+    assert reply.status_code == 422
+    assert "made_by" in str(reply.json()["detail"])
     assert shown(alice)[0]["made_by"] == "Alice"
+    assert shown(alice)[0]["title"] == "Walk"
 
 
 def test_a_change_that_changes_nothing_creates_no_notice(alice, bob):
@@ -374,7 +378,7 @@ def test_a_change_notifies_a_member_it_removes(alice, bob):
 
     alice.patch(f"/bookings/{booking_id}", json={"members": ["Alice"]})
 
-    assert notices_of(bob)[0]["text"] == "Alice changed 'Walk' on 2026-12-24 at 12:00."
+    assert notices_of(bob)[0]["text"] == "Alice removed you from 'Walk' on 2026-12-24 at 12:00."
     assert notices_of(alice) == []
 
 
@@ -384,18 +388,18 @@ def test_a_change_notifies_a_member_it_adds_and_never_the_one_who_acted(alice, b
     reply = alice.patch(f"/bookings/{booking_id}", json={"members": ["Alice", "Bob"], "title": "Long walk"})
 
     assert reply.status_code == 200
-    assert notices_of(bob)[0]["text"] == "Alice changed 'Long walk' on 2026-12-24 at 12:00."
+    assert notices_of(bob)[0]["text"] == "Alice added you to 'Long walk' on 2026-12-24 at 12:00."
     assert notices_of(alice) == []
 
 
-def test_a_member_who_changes_a_booking_gets_no_notice_of_their_own_change(alice, bob):
+def test_a_member_who_changes_a_booking_is_not_told_but_its_maker_is(alice, bob):
     booking_id = make(alice, title="Walk", members=["Bob"])
     bob_before = notices_of(bob)
 
     assert bob.patch(f"/bookings/{booking_id}", json={"title": "Dentist"}).status_code == 200
 
     assert notices_of(bob) == bob_before
-    assert notices_of(alice) == []  # the maker is not a member, so she is not told
+    assert notices_of(alice)[0]["text"] == "Bob changed 'Dentist' on 2026-12-24 at 12:00."
 
 
 def test_a_refused_change_creates_no_notice_at_all(alice, bob):
@@ -501,3 +505,173 @@ def test_two_changes_racing_for_the_same_slot_leave_exactly_one(tmp_path, sign_i
         assert sorted(statuses) == [200, 409]
         times = sorted(b["time"] for b in shown(client))
         assert times.count("12:00") == 1 and len(times) == 2  # the loser stays where it was
+
+
+# Round 1 fixes: what each notice says, what a change checks, and what must never be half done
+
+
+def test_a_move_says_the_old_date_and_time(alice, bob):
+    booking_id = make(alice, title="Walk", members=["Alice", "Bob"])
+
+    alice.patch(f"/bookings/{booking_id}", json={"date": "2026-12-25", "time": "13:00"})
+
+    assert notices_of(bob)[0]["text"] == (
+        "Alice moved 'Walk' on 2026-12-25 at 13:00 from 2026-12-24 at 12:00."
+    )
+
+
+def test_a_change_that_does_not_move_it_says_what_is_now_true(alice, bob):
+    booking_id = make(alice, title="Walk", members=["Alice", "Bob"])
+
+    alice.patch(f"/bookings/{booking_id}", json={"duration": 45})
+
+    assert notices_of(bob)[0]["text"] == "Alice changed 'Walk' on 2026-12-24 at 12:00."
+
+
+def test_a_change_of_things_alone_is_kept(alice):
+    booking_id = make(alice, members=["Alice"], things=["car"])
+
+    reply = alice.patch(f"/bookings/{booking_id}", json={"things": ["PS5"]})
+
+    assert reply.status_code == 200
+    assert shown(alice)[0]["things"] == ["PS5"]
+
+
+def test_moving_onto_a_thing_that_is_busy_clashes_and_names_it(alice, bob):
+    make(bob, time="12:00", duration=60, title="Drive", members=["Bob"], things=["car"])
+    booking_id = make(alice, time="09:00", title="Errand", members=["Alice"], things=["car"])
+
+    reply = alice.patch(f"/bookings/{booking_id}", json={"time": "12:15"})
+
+    assert reply.status_code == 409
+    assert reply.json()["busy"] == ["car"]
+    assert reply.json()["clashing_booking"]["title"] == "Drive"
+    assert shown(alice)[0]["time"] == "09:00"
+
+
+def test_moving_to_another_day_checks_that_day(alice):
+    make(alice, date="2026-12-25", time="12:00", title="Already there", members=["Alice"])
+    booking_id = make(alice, date="2026-12-24", time="12:00", title="Walk", members=["Alice"])
+
+    clash = alice.patch(f"/bookings/{booking_id}", json={"date": "2026-12-25"})
+    free = alice.patch(f"/bookings/{booking_id}", json={"date": "2026-12-25", "time": "14:00"})
+
+    assert clash.status_code == 409
+    assert clash.json()["clashing_booking"]["title"] == "Already there"
+    assert free.status_code == 200
+    assert shown(alice, "2026-12-24") == []
+
+
+def test_the_last_member_dropping_out_tells_the_maker(alice, bob):
+    booking_id = make(alice, title="Walk", members=["Bob"])
+
+    assert bob.post(f"/bookings/{booking_id}/drop-out").status_code == 204
+
+    assert shown(alice) == []
+    assert notices_of(alice)[0]["text"] == "Bob dropped out of 'Walk' on 2026-12-24 at 12:00."
+
+
+def test_the_maker_is_told_when_a_member_cancels_it(alice, bob):
+    booking_id = make(alice, title="Walk", members=["Bob"])
+
+    assert bob.delete(f"/bookings/{booking_id}").status_code == 204
+
+    assert notices_of(alice)[0]["text"] == "Bob cancelled 'Walk' on 2026-12-24 at 12:00."
+
+
+def test_a_day_listing_is_read_in_one_snapshot(app, alice, tmp_path, monkeypatch):
+    """While the listing reads a booking's members, no other connection may write: the read holds one snapshot."""
+    make(alice, time="09:00", title="Early", members=["Alice"])
+    make(alice, time="10:00", title="Late", members=["Alice"])
+    real_attached = main.attached
+    outcomes = []
+
+    def try_to_write_between_reads(db, booking_id):
+        try:
+            with contextlib.closing(sqlite3.connect(tmp_path / "changes.db", timeout=0)) as other, other:
+                other.execute("UPDATE bookings SET title = 'changed under the read' WHERE id = ?", (booking_id,))
+            outcomes.append("written")
+        except sqlite3.OperationalError:
+            outcomes.append("locked")
+        return real_attached(db, booking_id)
+
+    monkeypatch.setattr(main, "attached", try_to_write_between_reads)
+
+    reply = alice.get("/bookings", params={"date": DAY})
+
+    assert reply.status_code == 200
+    assert outcomes == ["locked", "locked"]
+    assert sorted(b["title"] for b in reply.json()) == ["Early", "Late"]
+
+
+@pytest.mark.parametrize("operation", ["change", "cancel", "drop-out"])
+def test_no_other_writer_gets_in_while_an_operation_is_checked_and_saved(
+    app, alice, bob, tmp_path, monkeypatch, operation
+):
+    """The check and the write share one transaction: another writer is refused until it ends."""
+    booking_id = make(alice, title="Walk", members=["Alice", "Bob"])
+    real_notify = main.notify
+    outcomes = []
+
+    def try_another_writer(*args, **kwargs):
+        try:
+            with contextlib.closing(sqlite3.connect(tmp_path / "changes.db", timeout=0)) as other, other:
+                other.execute("UPDATE bookings SET title = 'sneaked in' WHERE id = ?", (booking_id,))
+            outcomes.append("written")
+        except sqlite3.OperationalError:
+            outcomes.append("locked")
+        return real_notify(*args, **kwargs)
+
+    monkeypatch.setattr(main, "notify", try_another_writer)
+
+    if operation == "change":
+        reply = alice.patch(f"/bookings/{booking_id}", json={"title": "Dentist"})
+    elif operation == "cancel":
+        reply = alice.delete(f"/bookings/{booking_id}")
+    else:
+        reply = bob.post(f"/bookings/{booking_id}/drop-out")
+
+    assert reply.status_code in (200, 204)
+    assert outcomes == ["locked"]
+    assert all(b["title"] != "sneaked in" for b in shown(alice))
+
+
+@pytest.mark.parametrize(
+    "method, path, body",
+    [
+        ("patch", "/bookings/9223372036854775808", {"title": "x"}),
+        ("patch", "/bookings/99999999999999999999", {"title": "x"}),
+        ("patch", "/bookings/0", {"title": "x"}),
+        ("delete", "/bookings/99999999999999999999", None),
+        ("delete", "/bookings/-1", None),
+        ("post", "/bookings/99999999999999999999/drop-out", None),
+    ],
+)
+def test_an_id_out_of_range_is_422_not_a_crash(alice, method, path, body):
+    kwargs = {"json": body} if body is not None else {}
+
+    reply = getattr(alice, method)(path, **kwargs)
+
+    assert reply.status_code == 422
+
+
+@pytest.mark.parametrize(
+    "body, status",
+    [
+        ({"ids": [10**30]}, 422),
+        ({"ids": [0]}, 422),
+        ({"ids": list(range(1, 502))}, 422),  # more than 500
+        ({"ids": list(range(1, 501))}, 204),  # exactly 500 is fine
+    ],
+)
+def test_mark_read_with_oversized_ids_or_a_huge_list_is_refused_not_a_crash(bob, body, status):
+    assert bob.post("/notices/read", json=body).status_code == status
+
+
+def test_a_change_with_an_unknown_field_is_422_and_changes_nothing(alice):
+    booking_id = make(alice, title="Walk")
+
+    reply = alice.patch(f"/bookings/{booking_id}", json={"title": "Dentist", "colour": "red"})
+
+    assert reply.status_code == 422
+    assert shown(alice)[0]["title"] == "Walk"

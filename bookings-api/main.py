@@ -1,4 +1,5 @@
-"""Bookings backend: sign in with a PIN, create a booking, list a day's bookings."""
+"""Bookings backend: sign in with a PIN; create, change, cancel and drop out of bookings; list a day's bookings;
+read notices about them."""
 
 import contextlib
 import datetime
@@ -16,10 +17,13 @@ from pathlib import Path
 from typing import Annotated, Callable, NamedTuple
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi import Path as PathParam
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from pydantic import AfterValidator, BaseModel, Field, StringConstraints, StrictInt, ValidationError, model_validator
+from pydantic import (
+    AfterValidator, BaseModel, ConfigDict, Field, StringConstraints, StrictInt, ValidationError, model_validator,
+)
 
 DEFAULT_DB = Path(__file__).parent / "data" / "bookings.db"
 DEFAULT_CORS_ORIGINS = "http://localhost:5173"  # a Vite dev server
@@ -144,7 +148,7 @@ class NewBooking(BaseModel):
 
 
 class Booking(BaseModel):
-    """A stored booking, as returned by both operations."""
+    """A stored booking, as the operations return it."""
 
     id: int
     date: str
@@ -174,8 +178,15 @@ class Clash(BaseModel):
     busy: list[str]
 
 
+MAX_ID = 2**63 - 1  # the largest id SQLite stores; anything bigger can never be a booking or notice
+BookingId = Annotated[int, PathParam(ge=1, le=MAX_ID, description="The booking's id")]
+NoticeId = Annotated[StrictInt, Field(ge=1, le=MAX_ID)]
+
+
 class BookingChanges(BaseModel):
-    """Any of these may be sent. The booking as it would be is then checked like a new one."""
+    """Any of these may be sent, and nothing else. The booking as it would be is then checked like a new one."""
+
+    model_config = ConfigDict(extra="forbid")
 
     date: Date | None = None
     time: Time | None = None
@@ -193,7 +204,7 @@ class Notice(BaseModel):
 
 
 class MarkRead(BaseModel):
-    ids: list[StrictInt] = Field(description="Ids of your own notices; other ids are ignored")
+    ids: list[NoticeId] = Field(max_length=500, description="Ids of your own notices; other ids are ignored")
 
 
 @dataclass
@@ -423,7 +434,7 @@ def create_app(db_path: Path | str | None = None, clock: Callable[[], float] = t
             )
             booking_id = cursor.lastrowid
             attach_items(db, booking_id, member_ids, thing_ids)
-            notify(db, maker, member_ids, f"booked {describe(booking.title, booking.date, booking.time)}.")
+            notify_all(db, maker, member_ids, f"booked {describe(booking.title, booking.date, booking.time)}.")
         return Booking(
             id=booking_id, date=booking.date, time=booking.time, title=booking.title, duration=booking.duration,
             members=list(member_ids.values()), things=list(thing_ids.values()), made_by=maker.name,
@@ -432,6 +443,7 @@ def create_app(db_path: Path | str | None = None, clock: Callable[[], float] = t
     @app.get("/bookings", responses={401: {"description": "Not signed in."}})
     def list_bookings(date: Annotated[Date, Query()], _: Member = Depends(signed_in)) -> list[Booking]:
         with connect() as db:
+            db.execute("BEGIN")  # one snapshot: the rows and their members and things are read together
             rows = db.execute(
                 "SELECT b.id, b.date, b.time, b.title, b.duration, m.name AS made_by FROM bookings b "
                 "JOIN members m ON m.id = b.made_by_id WHERE b.date = ? ORDER BY b.time, b.id",
@@ -458,7 +470,7 @@ def create_app(db_path: Path | str | None = None, clock: Callable[[], float] = t
         },
     )
     def change_booking(
-        booking_id: int, changes: BookingChanges, actor: Member = Depends(signed_in)
+        booking_id: BookingId, changes: BookingChanges, actor: Member = Depends(signed_in)
     ) -> Booking | JSONResponse:
         with connect() as db:
             db.execute("BEGIN IMMEDIATE")  # the access check, the clash check and the write see the same data
@@ -494,8 +506,7 @@ def create_app(db_path: Path | str | None = None, clock: Callable[[], float] = t
                 db.execute(f"DELETE FROM {BOOKING_MEMBERS} WHERE booking_id = ?", (booking_id,))
                 db.execute(f"DELETE FROM {BOOKING_THINGS} WHERE booking_id = ?", (booking_id,))
                 attach_items(db, booking_id, member_ids, thing_ids)
-                affected = set(members) | set(member_ids)
-                notify(db, actor, affected, f"changed {describe(wanted.title, wanted.date, wanted.time)}.")
+                notify(db, actor, change_texts(current, members, wanted, member_ids))
             return booking_view(db, booking_id)
 
     @app.delete(
@@ -507,11 +518,14 @@ def create_app(db_path: Path | str | None = None, clock: Callable[[], float] = t
             404: {"description": "No such booking."},
         },
     )
-    def cancel_booking(booking_id: int, actor: Member = Depends(signed_in)) -> Response:
+    def cancel_booking(booking_id: BookingId, actor: Member = Depends(signed_in)) -> Response:
         with connect() as db:
             db.execute("BEGIN IMMEDIATE")
             current, members, _ = booking_for(db, booking_id, actor)
-            notify(db, actor, members, f"cancelled {describe(current['title'], current['date'], current['time'])}.")
+            notify_all(
+                db, actor, involved(members, current),
+                f"cancelled {describe(current['title'], current['date'], current['time'])}.",
+            )
             remove_booking(db, booking_id)
         return Response(status_code=204)
 
@@ -524,14 +538,20 @@ def create_app(db_path: Path | str | None = None, clock: Callable[[], float] = t
             404: {"description": "No such booking."},
         },
     )
-    def drop_out(booking_id: int, actor: Member = Depends(signed_in)) -> Response:
-        """The Member leaves. The booking stays for the others; if nobody is left it is cancelled."""
+    def drop_out(booking_id: BookingId, actor: Member = Depends(signed_in)) -> Response:
+        """The Member leaves. The booking stays for the others; if nobody is left it is cancelled.
+
+        The Member who made it is told too, even when they are not in it.
+        """
         with connect() as db:
             db.execute("BEGIN IMMEDIATE")
             current, members, _ = booking_for(db, booking_id, actor)
             if actor.id not in members:
                 raise HTTPException(status_code=403, detail="Only a member of this booking can drop out of it.")
-            notify(db, actor, members, f"dropped out of {describe(current['title'], current['date'], current['time'])}.")
+            notify_all(
+                db, actor, involved(members, current),
+                f"dropped out of {describe(current['title'], current['date'], current['time'])}.",
+            )
             if len(members) == 1:
                 remove_booking(db, booking_id)
             else:
@@ -710,11 +730,44 @@ def describe(title: str, date: str, time: str) -> str:
     return f"'{title}' on {date} at {time}"
 
 
-def notify(db, actor: Member, member_ids, text: str) -> None:
-    """A notice for each of these Members except the one who acted. ``text`` follows the actor's name."""
+def involved(members: dict, current) -> set[int]:
+    """The Members a notice about this booking goes to: its Members and the one who made it."""
+    return set(members) | {current["made_by_id"]}
+
+
+def change_texts(current, old_members: dict, wanted: NewBooking, new_member_ids: dict) -> dict[int, str]:
+    """What each affected Member is told about a change, by member id (the actor's name is added on send).
+
+    A removed Member is told they were removed; an added one, that they were added; the moved date and time
+    name the old ones; everyone else gets the change itself.
+    """
+    before, after = set(old_members), set(new_member_ids)
+    moved = (current["date"], current["time"]) != (wanted.date, wanted.time)
+    if moved:
+        general = (f"moved {describe(wanted.title, wanted.date, wanted.time)} "
+                   f"from {current['date']} at {current['time']}.")
+    else:
+        general = f"changed {describe(wanted.title, wanted.date, wanted.time)}."
+    texts = {}
+    for member_id in before | after | {current["made_by_id"]}:
+        if member_id in before and member_id not in after:
+            texts[member_id] = f"removed you from {describe(current['title'], current['date'], current['time'])}."
+        elif member_id in after and member_id not in before:
+            texts[member_id] = f"added you to {describe(wanted.title, wanted.date, wanted.time)}."
+        else:
+            texts[member_id] = general
+    return texts
+
+
+def notify(db, actor: Member, texts: dict[int, str]) -> None:
+    """A notice to each Member in ``texts`` except the one who acted. The text follows the actor's name."""
     now = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
-    recipients = sorted(set(member_ids) - {actor.id})
     db.executemany(
         "INSERT INTO notices (member_id, text, created_at, read) VALUES (?, ?, ?, 0)",
-        [(member_id, f"{actor.name} {text}", now) for member_id in recipients],
+        [(member_id, f"{actor.name} {text}", now) for member_id, text in sorted(texts.items()) if member_id != actor.id],
     )
+
+
+def notify_all(db, actor: Member, member_ids, text: str) -> None:
+    """The same notice to each of these Members, except the one who acted."""
+    notify(db, actor, {member_id: text for member_id in member_ids})
