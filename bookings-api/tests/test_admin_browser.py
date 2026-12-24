@@ -53,7 +53,7 @@ def server(tmp_path):
     )
     base = f"http://127.0.0.1:{port}"
     try:
-        for _ in range(100):
+        for _ in range(300):  # up to 30 s: a loaded machine starts slowly
             try:
                 urllib.request.urlopen(f"{base}/admin", timeout=1)
                 break
