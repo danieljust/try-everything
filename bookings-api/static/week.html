@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Family bookings</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/week.css">
+</head>
+<body>
+  <header>
+    <h1>Family bookings</h1>
+    <p id="who-line" hidden>Signed in as <span id="who"></span>. <button type="button" id="sign-out">Sign out</button></p>
+  </header>
+
+  <p id="status" role="status" aria-live="polite"></p>
+
+  <section id="sign-in" hidden>
+    <h2>Sign in</h2>
+    <form id="login-form">
+      <label>Member name <input name="member" autocomplete="username" required></label>
+      <label>PIN <input name="pin" type="password" inputmode="numeric" autocomplete="current-password" required></label>
+      <button type="submit">Sign in</button>
+    </form>
+  </section>
+
+  <div id="app" hidden>
+    <section id="week-controls">
+      <div class="row">
+        <button type="button" id="previous-week">Previous week</button>
+        <button type="button" id="this-week">This week</button>
+        <button type="button" id="next-week">Next week</button>
+      </div>
+      <p id="week-range"></p>
+      <label class="only-mine"><input type="checkbox" id="only-mine"> Only mine</label>
+    </section>
+
+    <section id="notices">
+      <h2>Notices <span id="notices-count">0 unread</span></h2>
+      <ul id="notice-list"></ul>
+    </section>
+
+    <section id="new-section">
+      <form id="new-booking">
+        <h2>New booking</h2>
+        <label>Date <input type="date" name="date" required></label>
+        <label>Time <input type="time" name="time" required></label>
+        <label class="inline"><input type="checkbox" name="whole_day"> Whole day</label>
+        <label>Duration (minutes) <input type="number" name="duration" value="30"></label>
+        <label>Title <input name="title" maxlength="200" required></label>
+        <fieldset>
+          <legend>Members</legend>
+          <div class="choices" data-kind="members"></div>
+        </fieldset>
+        <fieldset>
+          <legend>Things</legend>
+          <div class="choices" data-kind="things"></div>
+        </fieldset>
+        <button type="submit">Book</button>
+        <p class="form-message" role="status"></p>
+      </form>
+    </section>
+
+    <div id="days"></div>
+  </div>
+
+  <script src="/week.js"></script>
+</body>
+</html>

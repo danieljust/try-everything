@@ -667,6 +667,21 @@ def create_app(db_path: Path | str | None = None, clock: Callable[[], float] = t
             ).fetchall()
         return [row["name"] for row in rows]
 
+    # The week view: plain files from static/, served from this origin only, with the same strict policy as the
+    # admin page. Every booking it shows comes from the routes above, signed in with the Member's cookie.
+
+    @app.get("/", include_in_schema=False)
+    def week_page() -> FileResponse:
+        return FileResponse(STATIC_DIR / "week.html", media_type="text/html", headers={"Content-Security-Policy": ADMIN_CSP})
+
+    @app.get("/week.js", include_in_schema=False)
+    def week_script() -> FileResponse:
+        return FileResponse(STATIC_DIR / "week.js", media_type="text/javascript")
+
+    @app.get("/week.css", include_in_schema=False)
+    def week_style() -> FileResponse:
+        return FileResponse(STATIC_DIR / "week.css", media_type="text/css")
+
     # The admin panel. Its own cookie and its own sessions: a Member's session opens none of it, and an
     # admin session signs in to no Member route.
 

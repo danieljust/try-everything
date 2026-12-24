@@ -45,6 +45,8 @@ Tests go through the HTTP API with a temporary database. They never touch `data/
 
 `tests/test_admin_browser.py` starts the server on a free port with a temporary database, and drives the Google Chrome installed on this Mac (`chromium.launch(channel="chrome")`) through the admin panel. It is skipped, with the reason shown, if Chrome is not at `/Applications/Google Chrome.app`. It needs no browser download, so do not run `playwright install`.
 
+`tests/test_week_browser.py` does the same for the week view, at desktop width and at 390px. It clicks every button and control, fixes the browser's clock to a known week, and fails on any console or page error that is not an expected refusal. `tests/test_week_view.py` checks what the server sends for `/` and the rules the page's files follow.
+
 ## API
 
 Every route below except `POST /login` needs a sign-in. Without one the answer is `401`.
@@ -309,6 +311,19 @@ A Member or Thing that is in a Booking today or later cannot be removed, and nei
 The admin sign-in uses its own cookie, `bookings_admin_session`, which is HttpOnly and SameSite=Strict. The session is stored only as a hash, and it is valid only for the admin username and password it was made with: change `ADMIN_USER` or `ADMIN_PASSWORD` and every admin session ends. An empty `ADMIN_USER` or `ADMIN_PASSWORD` means the default. A Member's session opens none of the admin panel, and an admin session opens none of the Member routes. The admin password gets the same lock as a PIN: 5 wrong tries within 5 minutes block it for 5 minutes, even for the right password.
 
 The panel's API is under `/admin/api`, with `POST /admin/login`, `POST /admin/logout` and the Member and Thing routes. The routes are listed in the interactive docs at http://127.0.0.1:8000/docs.
+
+## Week view
+
+The family's web page. With the server running, open http://127.0.0.1:8000/ in a browser on this machine. It is plain HTML, CSS and JavaScript from `static/`, with no build step and nothing from the internet.
+
+- **Sign in** with your Member name and PIN (for local development, `Alice` or `Bob` with `1234`). The browser stays signed in until you press **Sign out**. If your session ends, the sign-in form comes back with a message.
+- **The week** opens on the current Monday to Sunday, worked out from this computer's date. **Previous week**, **This week** and **Next week** move through the weeks. Each day lists everyone's Bookings. Tick **Only mine** to show just the Bookings you are in. A narrow window (a phone at 390px) stacks the days one above another.
+- **New booking** takes a date, a time, a duration in minutes, a title, the Members and the Things. Tick **Whole day** for a booking from 00:00 that lasts 1440 minutes (it shows as "All day"). A clash is shown next to the form and names who or what is busy and in which Booking. A refused value, such as a duration under 15, is shown the same way.
+- **Edit** opens a form under a Booking, with its own values. Only changed fields are sent, and **Save changes** or **Cancel edit** finishes it. A Member who has since been removed from the family stays shown, disabled, and does not stop the other fields being saved.
+- **Cancel booking** asks first, and removes the Booking for everyone. **Drop out** leaves a Booking you are in, and the rest of its Members keep it. Edit and Cancel show for the Members of a Booking and the Member who made it. Drop out shows only for Members of it.
+- **Notices** show how many are unread, with the list below. **Mark as read** clears one.
+
+The server still listens on `127.0.0.1`, so only this machine can open the page. Phones on home Wi-Fi are not set up yet.
 
 ## Seed script
 
