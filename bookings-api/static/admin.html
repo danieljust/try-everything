@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Bookings admin</title>
+  <link rel="stylesheet" href="/admin/static/admin.css">
+</head>
+<body>
+  <h1>Bookings admin</h1>
+  <p class="warning">Local development only. The default admin/admin must be changed before any other use.</p>
+
+  <section id="sign-in" hidden>
+    <h2>Sign in</h2>
+    <form id="login-form">
+      <label>Username <input name="username" autocomplete="username" required></label>
+      <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+      <button type="submit">Sign in</button>
+    </form>
+  </section>
+
+  <section id="panel" hidden>
+    <p><button type="button" id="sign-out">Sign out</button></p>
+    <p id="status" role="status"></p>
+
+    <h2>Members</h2>
+    <form id="add-member-form">
+      <label>New member name <input name="name" required maxlength="50"></label>
+      <button type="submit">Add member</button>
+    </form>
+    <ul id="members-list"></ul>
+
+    <h2>Things</h2>
+    <form id="add-thing-form">
+      <label>New thing name <input name="name" required maxlength="50"></label>
+      <button type="submit">Add thing</button>
+    </form>
+    <ul id="things-list"></ul>
+  </section>
+
+  <script src="/admin/static/admin.js"></script>
+</body>
+</html>

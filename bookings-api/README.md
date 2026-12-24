@@ -29,6 +29,8 @@ python3 -m venv .venv
 
 **Upgrading from the version without changes and notices:** nothing to do. The `notices` table is created on start, and existing bookings stay as they are.
 
+**Upgrading from the version without the admin panel:** delete `data/bookings.db` by hand as well. Members and Things get a `removed` flag, names are unique only among those not removed, and there is a table for admin sessions. There is no migration, so existing bookings are lost. A new file is created on start.
+
 It listens on `127.0.0.1:8000`, so only this machine can reach it. Interactive API docs are at http://127.0.0.1:8000/docs.
 
 **Local development only:** the start Members, `Alice` and `Bob`, have the PIN `1234` until a PIN is set for them. That default is for local development and must not be used anywhere else.
@@ -40,6 +42,8 @@ It listens on `127.0.0.1:8000`, so only this machine can reach it. Interactive A
 ```
 
 Tests go through the HTTP API with a temporary database. They never touch `data/bookings.db`.
+
+`tests/test_admin_browser.py` starts the server on a free port with a temporary database, and drives the Google Chrome installed on this Mac (`chromium.launch(channel="chrome")`) through the admin panel. It is skipped, with the reason shown, if Chrome is not at `/Applications/Google Chrome.app`. It needs no browser download, so do not run `playwright install`.
 
 ## API
 
@@ -285,6 +289,25 @@ curl -s -b .cookies.txt "http://127.0.0.1:8000/things"
 
 Return `["Alice", "Bob"]` and `["car", "PS5"]`.
 
+## Admin panel
+
+**Local development only.** The default username and password are `admin` and `admin`. Anyone who can reach the server and knows them can use the panel, so set `ADMIN_USER` and `ADMIN_PASSWORD` to other values before any other use.
+
+Open http://127.0.0.1:8000/admin and sign in. The page is plain HTML with its own script and style from `static/`, with no build step and no outside files. It lists Members and Things, and it can:
+
+- add a Member or a Thing;
+- rename a Member or a Thing;
+- set a Member's PIN (4 to 8 digits). This ends that Member's sessions and clears any lock on them;
+- remove a Member or a Thing.
+
+Names are unique in any case, so `alice` cannot be added while `Alice` is listed (`409`).
+
+A Member or Thing that is in a Booking today or later cannot be removed, and neither can a Member who made one. That is refused with `409` and a message naming the item. "Today" is the server's local date. Removing is a mark, not a delete: past Bookings still show the name, but the removed Member cannot sign in or be booked, and the name is free to add again.
+
+The admin sign-in uses its own cookie, `bookings_admin_session`, which is HttpOnly and SameSite=Strict. The session is stored only as a hash. A Member's session opens none of the admin panel, and an admin session opens none of the Member routes. The admin password gets the same lock as a PIN: 5 wrong tries within 5 minutes block it for 5 minutes, even for the right password.
+
+The panel's API is under `/admin/api`, with `POST /admin/login`, `POST /admin/logout` and the Member and Thing routes. The routes are listed in the interactive docs at http://127.0.0.1:8000/docs.
+
 ## Seed script
 
 `seed.py` fills a running server with about 10 fake bookings, on days relative to today, including one whole-day booking. It uses only the Python standard library and talks to the server over HTTP. It signs in first, as `Alice` with PIN `1234` unless `--member` and `--pin` say otherwise:
@@ -307,7 +330,9 @@ Set these as environment variables before starting the server.
 |---|---|---|
 | `BOOKINGS_DB` | `data/bookings.db` in this folder (git-ignored) | The SQLite file. The folder and the table are created on first start. |
 | `CORS_ORIGINS` | `http://localhost:5173` | Comma-separated browser origins allowed to call the API, with credentials (the session cookie and the `Authorization` header). Others get no CORS headers. |
+| `ADMIN_USER` | `admin` | The admin panel's username. Local development only: set your own before any other use. |
+| `ADMIN_PASSWORD` | `admin` | The admin panel's password. Local development only: set your own before any other use. |
 
 ## Not included
 
-Fetching one booking, a health check, timezones, bookings that cross midnight, overlap checks across days, calendars, and repeating bookings. There is no way yet to add, rename or remove Members and Things, or to set a PIN other than by hand. A session has no expiry other than logout. Notices are read through the API only: no push, email or other messages.
+Fetching one booking, a health check, timezones, bookings that cross midnight, overlap checks across days, calendars, and repeating bookings. Members and Things are managed in the admin panel above, and PINs are set there too. A session has no expiry other than logout. Notices are read through the API only: no push, email or other messages.

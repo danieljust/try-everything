@@ -20,12 +20,19 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi import Path as PathParam
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import (
     AfterValidator, BaseModel, ConfigDict, Field, StringConstraints, StrictInt, ValidationError, model_validator,
 )
 
 DEFAULT_DB = Path(__file__).parent / "data" / "bookings.db"
+STATIC_DIR = Path(__file__).parent / "static"  # the admin panel's page, script and style
+DEFAULT_ADMIN_USER = "admin"  # local development only: set ADMIN_USER and ADMIN_PASSWORD before any other use
+DEFAULT_ADMIN_PASSWORD = "admin"
+ADMIN_COOKIE = "bookings_admin_session"
+ADMIN_CSP = "default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; frame-ancestors 'none'"
+ADMIN_KEY = "admin"  # the wrong-try count for the admin password; Member keys start with "member:"
 DEFAULT_CORS_ORIGINS = "http://localhost:5173"  # a Vite dev server
 DEFAULT_DURATION = 30  # minutes
 MINUTES_PER_DAY = 24 * 60
@@ -207,6 +214,72 @@ class MarkRead(BaseModel):
     ids: list[NoticeId] = Field(max_length=500, description="Ids of your own notices; other ids are ignored")
 
 
+RowId = Annotated[int, PathParam(ge=1, le=MAX_ID, description="The id of a Member or Thing")]
+
+
+class AdminLogin(BaseModel):
+    username: str = Field(max_length=200)
+    password: str = Field(max_length=200)
+
+
+class AdminSignedIn(BaseModel):
+    signed_in: bool
+
+
+class AdminName(BaseModel):
+    """A Member's or Thing's name, as the admin panel sends it."""
+
+    name: Name
+
+
+class AdminPin(BaseModel):
+    pin: Pin
+
+
+class AdminMember(BaseModel):
+    id: int
+    name: str
+    has_pin: bool
+
+
+class AdminThing(BaseModel):
+    id: int
+    name: str
+
+
+RowId = Annotated[int, PathParam(ge=1, le=MAX_ID, description="The id of a Member or Thing")]
+
+
+class AdminLogin(BaseModel):
+    username: str = Field(max_length=200)
+    password: str = Field(max_length=200)
+
+
+class AdminSignedIn(BaseModel):
+    signed_in: bool
+
+
+class AdminName(BaseModel):
+    """A Member's or Thing's name, as the admin panel sends it."""
+
+    name: Name
+
+
+class AdminPin(BaseModel):
+    pin: Pin
+
+
+class AdminMember(BaseModel):
+    id: int
+    name: str
+    has_pin: bool
+
+
+class AdminThing(BaseModel):
+    id: int
+    name: str
+
+
 @dataclass
 class PinFailures:
     """Tries for one Member: when the window started, wrong PINs so far, tries being checked, and any lock."""
@@ -220,6 +293,8 @@ class PinFailures:
 def create_app(db_path: Path | str | None = None, clock: Callable[[], float] = time.monotonic) -> FastAPI:
     db_path = Path(db_path or os.environ.get("BOOKINGS_DB") or DEFAULT_DB)
     db_path.parent.mkdir(parents=True, exist_ok=True)
+    admin_user = os.environ.get("ADMIN_USER", DEFAULT_ADMIN_USER)
+    admin_password = os.environ.get("ADMIN_PASSWORD", DEFAULT_ADMIN_PASSWORD)
     failures: dict[str, PinFailures] = {}  # in memory: a restart clears the locks
     failures_lock = threading.Lock()
 
@@ -238,19 +313,28 @@ def create_app(db_path: Path | str | None = None, clock: Callable[[], float] = t
             "time TEXT NOT NULL, title TEXT NOT NULL, duration INTEGER NOT NULL, "
             "made_by_id INTEGER NOT NULL REFERENCES members(id))"
         )
+        # A removed Member or Thing stays as a row, so past bookings still name it; removed=1 hides it.
         db.execute(
             f"CREATE TABLE IF NOT EXISTS {MEMBERS} ("
-            "id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE COLLATE NOCASE, "
-            "pin_salt TEXT, pin_hash TEXT)"  # no PIN until one is set: pin_hash is NULL
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL COLLATE NOCASE, "
+            "pin_salt TEXT, pin_hash TEXT, removed INTEGER NOT NULL DEFAULT 0)"  # no PIN until one is set
+        )
+        db.execute(
+            f"CREATE UNIQUE INDEX IF NOT EXISTS {MEMBERS}_live_name ON {MEMBERS} (name) WHERE removed = 0"
         )
         db.execute(
             f"CREATE TABLE IF NOT EXISTS {THINGS} ("
-            "id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE COLLATE NOCASE)"
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL COLLATE NOCASE, "
+            "removed INTEGER NOT NULL DEFAULT 0)"
+        )
+        db.execute(
+            f"CREATE UNIQUE INDEX IF NOT EXISTS {THINGS}_live_name ON {THINGS} (name) WHERE removed = 0"
         )
         db.execute(
             "CREATE TABLE IF NOT EXISTS sessions ("
             "token_hash TEXT PRIMARY KEY, member_id INTEGER NOT NULL REFERENCES members(id))"
         )
+        db.execute("CREATE TABLE IF NOT EXISTS admin_sessions (token_hash TEXT PRIMARY KEY)")
         for link in (BOOKING_MEMBERS, BOOKING_THINGS):
             db.execute(
                 f"CREATE TABLE IF NOT EXISTS {link} ("
@@ -298,7 +382,7 @@ def create_app(db_path: Path | str | None = None, clock: Callable[[], float] = t
             with connect() as db:
                 row = db.execute(
                     "SELECT m.id, m.name FROM sessions s JOIN members m ON m.id = s.member_id "
-                    "WHERE s.token_hash = ?",
+                    "WHERE s.token_hash = ? AND m.removed = 0",
                     (token_digest(token),),
                 ).fetchone()
         if row is None:
@@ -350,7 +434,7 @@ def create_app(db_path: Path | str | None = None, clock: Callable[[], float] = t
         429: {"description": "Too many wrong PINs for this member; wait and try again."},
     })
     def login(login: Login, request: Request, response: Response) -> SignedIn | JSONResponse:
-        key = login.member.casefold()
+        key = member_key(login.member)
         now = clock()
         forget_expired(now)
         attempt, wait = start_attempt(key, now)
@@ -364,7 +448,8 @@ def create_app(db_path: Path | str | None = None, clock: Callable[[], float] = t
         try:
             with connect() as db:
                 row = db.execute(
-                    "SELECT id, name, pin_salt, pin_hash FROM members WHERE name = ?", (login.member,)
+                    "SELECT id, name, pin_salt, pin_hash FROM members WHERE name = ? AND removed = 0",
+                    (login.member,),
                 ).fetchone()
             if row is not None and row["pin_hash"] is not None:
                 matched = pin_matches(login.pin, row["pin_salt"], row["pin_hash"])
@@ -589,14 +674,209 @@ def create_app(db_path: Path | str | None = None, clock: Callable[[], float] = t
     @app.get("/members", responses={401: {"description": "Not signed in."}})
     def list_members(_: Member = Depends(signed_in)) -> list[str]:
         with connect() as db:
-            rows = db.execute(f"SELECT name FROM {MEMBERS} ORDER BY name COLLATE NOCASE").fetchall()
+            rows = db.execute(
+                f"SELECT name FROM {MEMBERS} WHERE removed = 0 ORDER BY name COLLATE NOCASE"
+            ).fetchall()
         return [row["name"] for row in rows]
 
     @app.get("/things", responses={401: {"description": "Not signed in."}})
     def list_things(_: Member = Depends(signed_in)) -> list[str]:
         with connect() as db:
-            rows = db.execute(f"SELECT name FROM {THINGS} ORDER BY name COLLATE NOCASE").fetchall()
+            rows = db.execute(
+                f"SELECT name FROM {THINGS} WHERE removed = 0 ORDER BY name COLLATE NOCASE"
+            ).fetchall()
         return [row["name"] for row in rows]
+
+    # The admin panel. Its own cookie and its own sessions: a Member's session opens none of it, and an
+    # admin session signs in to no Member route.
+
+    def admin_signed_in(request: Request) -> None:
+        token = request.cookies.get(ADMIN_COOKIE)
+        if token:
+            with connect() as db:
+                row = db.execute(
+                    "SELECT 1 FROM admin_sessions WHERE token_hash = ?", (token_digest(token),)
+                ).fetchone()
+            if row is not None:
+                return
+        raise HTTPException(status_code=401, detail="Sign in to the admin panel first.")
+
+    @app.get("/admin", include_in_schema=False)
+    def admin_page() -> FileResponse:
+        return FileResponse(STATIC_DIR / "admin.html", headers={"Content-Security-Policy": ADMIN_CSP})
+
+    app.mount("/admin/static", StaticFiles(directory=STATIC_DIR, check_dir=False), name="admin-static")
+
+    @app.post("/admin/login", response_model=AdminSignedIn, responses={
+        401: {"description": "Wrong username or password."},
+        429: {"description": "Too many wrong passwords; wait and try again."},
+    })
+    def admin_login(login: AdminLogin, request: Request, response: Response) -> AdminSignedIn | JSONResponse:
+        now = clock()
+        forget_expired(now)
+        attempt, wait = start_attempt(ADMIN_KEY, now)
+        if attempt is None:
+            return JSONResponse(
+                status_code=429,
+                content={"detail": "Too many wrong passwords. Wait a few minutes and try again."},
+                headers={"Retry-After": str(wait)},
+            )
+        # Both are compared, so the username check does not finish sooner than the password one.
+        user_ok = hmac.compare_digest(login.username.encode(), admin_user.encode())
+        password_ok = hmac.compare_digest(login.password.encode(), admin_password.encode())
+        matched = user_ok and password_ok
+        finish_attempt(ADMIN_KEY, attempt, clock(), matched)
+        if not matched:
+            return JSONResponse(status_code=401, content={"detail": "Wrong username or password."})
+
+        token = secrets.token_urlsafe(32)
+        with connect() as db:
+            db.execute("INSERT INTO admin_sessions (token_hash) VALUES (?)", (token_digest(token),))
+        response.set_cookie(
+            ADMIN_COOKIE, token, httponly=True, samesite="strict", secure=request.url.scheme == "https",
+        )
+        return AdminSignedIn(signed_in=True)
+
+    @app.post("/admin/logout", status_code=204)
+    def admin_logout(request: Request) -> Response:
+        token = request.cookies.get(ADMIN_COOKIE)
+        if token:
+            with connect() as db:
+                db.execute("DELETE FROM admin_sessions WHERE token_hash = ?", (token_digest(token),))
+        reply = Response(status_code=204)
+        reply.delete_cookie(ADMIN_COOKIE, path="/", httponly=True, samesite="strict",
+                            secure=request.url.scheme == "https")
+        return reply
+
+    @app.get("/admin/api/members", response_model=list[AdminMember],
+             responses={401: {"description": "Not signed in to the admin panel."}},
+             dependencies=[Depends(admin_signed_in)])
+    def admin_list_members() -> list[AdminMember]:
+        with connect() as db:
+            rows = db.execute(
+                f"SELECT id, name, pin_hash FROM {MEMBERS} WHERE removed = 0 ORDER BY name COLLATE NOCASE"
+            ).fetchall()
+        return [AdminMember(id=row["id"], name=row["name"], has_pin=row["pin_hash"] is not None) for row in rows]
+
+    @app.post("/admin/api/members", status_code=201, response_model=AdminMember,
+              responses={401: {"description": "Not signed in to the admin panel."},
+                         409: {"description": "That name is already on the list."}},
+              dependencies=[Depends(admin_signed_in)])
+    def admin_add_member(body: AdminName) -> AdminMember | JSONResponse:
+        with connect() as db:
+            db.execute("BEGIN IMMEDIATE")  # the check and the insert see the same names
+            if name_taken(db, MEMBERS, body.name):
+                return name_conflict(body.name)
+            cursor = db.execute(f"INSERT INTO {MEMBERS} (name) VALUES (?)", (body.name,))
+        return AdminMember(id=cursor.lastrowid, name=body.name, has_pin=False)
+
+    @app.patch("/admin/api/members/{member_id}", response_model=AdminMember,
+               responses={401: {"description": "Not signed in to the admin panel."},
+                          404: {"description": "No such member."},
+                          409: {"description": "That name is already on the list."}},
+               dependencies=[Depends(admin_signed_in)])
+    def admin_rename_member(member_id: RowId, body: AdminName) -> AdminMember | JSONResponse:
+        with connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = live_row(db, MEMBERS, member_id)
+            if row is None:
+                return no_such("member")
+            if name_taken(db, MEMBERS, body.name, ignore=member_id):
+                return name_conflict(body.name)
+            db.execute(f"UPDATE {MEMBERS} SET name = ? WHERE id = ?", (body.name, member_id))
+            pin_set = db.execute("SELECT pin_hash FROM members WHERE id = ?", (member_id,)).fetchone()["pin_hash"]
+        return AdminMember(id=member_id, name=body.name, has_pin=pin_set is not None)
+
+    @app.put("/admin/api/members/{member_id}/pin", status_code=204, response_model=None,
+             responses={401: {"description": "Not signed in to the admin panel."},
+                        404: {"description": "No such member."},
+                        422: {"description": "The PIN is not 4 to 8 digits."}},
+             dependencies=[Depends(admin_signed_in)])
+    def admin_set_pin(member_id: RowId, body: AdminPin) -> Response | JSONResponse:
+        """Sets the Member's PIN, ends their sessions and clears any lock on them."""
+        salt = secrets.token_bytes(16)
+        with connect() as db:
+            row = live_row(db, MEMBERS, member_id)
+            if row is None:
+                return no_such("member")
+            db.execute(
+                f"UPDATE {MEMBERS} SET pin_salt = ?, pin_hash = ? WHERE id = ?",
+                (salt.hex(), hash_pin(body.pin, salt), member_id),
+            )
+            db.execute("DELETE FROM sessions WHERE member_id = ?", (member_id,))
+        with failures_lock:
+            failures.pop(member_key(row["name"]), None)
+        return Response(status_code=204)
+
+    @app.delete("/admin/api/members/{member_id}", status_code=204, response_model=None,
+                responses={401: {"description": "Not signed in to the admin panel."},
+                           404: {"description": "No such member."},
+                           409: {"description": "The member is in or made a booking today or later."}},
+                dependencies=[Depends(admin_signed_in)])
+    def admin_remove_member(member_id: RowId) -> Response | JSONResponse:
+        with connect() as db:
+            row = live_row(db, MEMBERS, member_id)
+            if row is None:
+                return no_such("member")
+            if upcoming_booking_with(db, BOOKING_MEMBERS, member_id) or db.execute(
+                "SELECT 1 FROM bookings WHERE made_by_id = ? AND date >= ?", (member_id, today())
+            ).fetchone():
+                return in_upcoming_booking(row["name"])
+            db.execute(f"UPDATE {MEMBERS} SET removed = 1 WHERE id = ?", (member_id,))
+            db.execute("DELETE FROM sessions WHERE member_id = ?", (member_id,))
+        return Response(status_code=204)
+
+    @app.get("/admin/api/things", response_model=list[AdminThing],
+             responses={401: {"description": "Not signed in to the admin panel."}},
+             dependencies=[Depends(admin_signed_in)])
+    def admin_list_things() -> list[AdminThing]:
+        with connect() as db:
+            rows = db.execute(
+                f"SELECT id, name FROM {THINGS} WHERE removed = 0 ORDER BY name COLLATE NOCASE"
+            ).fetchall()
+        return [AdminThing(id=row["id"], name=row["name"]) for row in rows]
+
+    @app.post("/admin/api/things", status_code=201, response_model=AdminThing,
+              responses={401: {"description": "Not signed in to the admin panel."},
+                         409: {"description": "That name is already on the list."}},
+              dependencies=[Depends(admin_signed_in)])
+    def admin_add_thing(body: AdminName) -> AdminThing | JSONResponse:
+        with connect() as db:
+            db.execute("BEGIN IMMEDIATE")  # the check and the insert see the same names
+            if name_taken(db, THINGS, body.name):
+                return name_conflict(body.name)
+            cursor = db.execute(f"INSERT INTO {THINGS} (name) VALUES (?)", (body.name,))
+        return AdminThing(id=cursor.lastrowid, name=body.name)
+
+    @app.patch("/admin/api/things/{thing_id}", response_model=AdminThing,
+               responses={401: {"description": "Not signed in to the admin panel."},
+                          404: {"description": "No such thing."},
+                          409: {"description": "That name is already on the list."}},
+               dependencies=[Depends(admin_signed_in)])
+    def admin_rename_thing(thing_id: RowId, body: AdminName) -> AdminThing | JSONResponse:
+        with connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if live_row(db, THINGS, thing_id) is None:
+                return no_such("thing")
+            if name_taken(db, THINGS, body.name, ignore=thing_id):
+                return name_conflict(body.name)
+            db.execute(f"UPDATE {THINGS} SET name = ? WHERE id = ?", (body.name, thing_id))
+        return AdminThing(id=thing_id, name=body.name)
+
+    @app.delete("/admin/api/things/{thing_id}", status_code=204, response_model=None,
+                responses={401: {"description": "Not signed in to the admin panel."},
+                           404: {"description": "No such thing."},
+                           409: {"description": "The thing is in a booking today or later."}},
+                dependencies=[Depends(admin_signed_in)])
+    def admin_remove_thing(thing_id: RowId) -> Response | JSONResponse:
+        with connect() as db:
+            row = live_row(db, THINGS, thing_id)
+            if row is None:
+                return no_such("thing")
+            if upcoming_booking_with(db, BOOKING_THINGS, thing_id):
+                return in_upcoming_booking(row["name"])
+            db.execute(f"UPDATE {THINGS} SET removed = 1 WHERE id = ?", (thing_id,))
+        return Response(status_code=204)
 
     return app
 
@@ -605,14 +885,61 @@ MEMBERS, THINGS = "members", "things"
 BOOKING_MEMBERS, BOOKING_THINGS = "booking_members", "booking_things"
 
 
+def member_key(name: str) -> str:
+    """The key a Member's wrong PINs are counted under; the admin password has its own (ADMIN_KEY)."""
+    return f"member:{name.casefold()}"
+
+
+def today() -> str:
+    """The server's local date, as the Day column stores it."""
+    return datetime.date.today().isoformat()
+
+
+def live_row(db, table: str, item_id: int):
+    """The row of a Member or Thing that has not been removed, or None."""
+    return db.execute(f"SELECT id, name FROM {table} WHERE id = ? AND removed = 0", (item_id,)).fetchone()
+
+
+def name_taken(db, table: str, name: str, ignore: int | None = None) -> bool:
+    """Whether a live Member or Thing already has this name, in any case, other than the one ``ignore``."""
+    row = db.execute(
+        f"SELECT id FROM {table} WHERE name = ? AND removed = 0 AND id != ?", (name, ignore or 0)
+    ).fetchone()
+    return row is not None
+
+
+def upcoming_booking_with(db, link_table: str, item_id: int) -> bool:
+    """Whether a Member or Thing is in a booking today or later."""
+    return db.execute(
+        f"SELECT 1 FROM {link_table} l JOIN bookings b ON b.id = l.booking_id WHERE l.item_id = ? AND b.date >= ?",
+        (item_id, today()),
+    ).fetchone() is not None
+
+
+def no_such(kind: str) -> JSONResponse:
+    return JSONResponse(status_code=404, content={"detail": f"No such {kind}."})
+
+
+def name_conflict(name: str) -> JSONResponse:
+    return JSONResponse(status_code=409, content={"detail": f"{name} is already on the list."})
+
+
+def in_upcoming_booking(name: str) -> JSONResponse:
+    """The 409 for removing someone who is still needed: a booking today or later names them, or they made one."""
+    return JSONResponse(status_code=409, content={
+        "detail": f"{name} is in a booking today or later, or made one, so cannot be removed. "
+                  "Move or cancel those bookings first.",
+    })
+
+
 def lookup(db, table: str, names: list[str]):
     """The ids and stored spellings of the names, each once, in stored order.
 
-    Returns (found, None), or (None, first name that is not known).
+    Returns (found, None), or (None, first name that is not known). Removed names are not known.
     """
     found = {}
     for name in names:
-        row = db.execute(f"SELECT id, name FROM {table} WHERE name = ?", (name,)).fetchone()
+        row = db.execute(f"SELECT id, name FROM {table} WHERE name = ? AND removed = 0", (name,)).fetchone()
         if row is None:
             return None, name
         found[row["id"]] = row["name"]

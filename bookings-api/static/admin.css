@@ -1,0 +1,51 @@
+body {
+  font-family: system-ui, sans-serif;
+  max-width: 40rem;
+  margin: 1.5rem auto;
+  padding: 0 1rem;
+  color: #1d1d1f;
+}
+
+.warning {
+  color: #8a4b00;
+  background: #fff4e0;
+  padding: 0.5rem 0.75rem;
+  border-radius: 6px;
+}
+
+label {
+  display: block;
+  margin: 0.5rem 0;
+}
+
+input {
+  margin-left: 0.25rem;
+  padding: 0.3rem;
+}
+
+button {
+  margin-left: 0.25rem;
+  padding: 0.3rem 0.6rem;
+}
+
+ul {
+  list-style: none;
+  padding: 0;
+}
+
+li {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.35rem 0;
+  border-bottom: 1px solid #e5e5ea;
+}
+
+li .name {
+  flex: 1;
+}
+
+li .note {
+  color: #6e6e73;
+  font-size: 0.9em;
+}
