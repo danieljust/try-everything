@@ -300,11 +300,13 @@ Open http://127.0.0.1:8000/admin and sign in. The page is plain HTML with its ow
 - set a Member's PIN (4 to 8 digits). This ends that Member's sessions and clears any lock on them;
 - remove a Member or a Thing.
 
-Names are unique in any case, so `alice` cannot be added while `Alice` is listed (`409`).
+Names are unique in any case, in any alphabet, so `alice` cannot be added while `Alice` is listed (`409`).
+
+**Keep other settings in step.** After renaming a Member or changing their PIN, update the settings that name them: `BOOKINGS_MEMBER` and `BOOKINGS_PIN` in the voice app's `.env` (`../voice-try`), and the `--member` and `--pin` flags of `seed.py`. The backend does not know those settings, so they are not changed for you.
 
 A Member or Thing that is in a Booking today or later cannot be removed, and neither can a Member who made one. That is refused with `409` and a message naming the item. "Today" is the server's local date. Removing is a mark, not a delete: past Bookings still show the name, but the removed Member cannot sign in or be booked, and the name is free to add again.
 
-The admin sign-in uses its own cookie, `bookings_admin_session`, which is HttpOnly and SameSite=Strict. The session is stored only as a hash. A Member's session opens none of the admin panel, and an admin session opens none of the Member routes. The admin password gets the same lock as a PIN: 5 wrong tries within 5 minutes block it for 5 minutes, even for the right password.
+The admin sign-in uses its own cookie, `bookings_admin_session`, which is HttpOnly and SameSite=Strict. The session is stored only as a hash, and it is valid only for the admin username and password it was made with: change `ADMIN_USER` or `ADMIN_PASSWORD` and every admin session ends. An empty `ADMIN_USER` or `ADMIN_PASSWORD` means the default. A Member's session opens none of the admin panel, and an admin session opens none of the Member routes. The admin password gets the same lock as a PIN: 5 wrong tries within 5 minutes block it for 5 minutes, even for the right password.
 
 The panel's API is under `/admin/api`, with `POST /admin/login`, `POST /admin/logout` and the Member and Thing routes. The routes are listed in the interactive docs at http://127.0.0.1:8000/docs.
 

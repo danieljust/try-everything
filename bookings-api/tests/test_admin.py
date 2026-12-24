@@ -1,11 +1,14 @@
 import datetime
+import re
 import sqlite3
+import tempfile
 import threading
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
-from main import create_app
+from main import ADMIN_CSP, create_app
 
 STATIC = Path(__file__).parent.parent / "static"
 ADMIN_COOKIE = "bookings_admin_session"
@@ -559,5 +562,152 @@ def test_a_removed_member_cannot_sign_in_even_with_the_right_pin(tmp_path):
 
         with TestClient(create_app(db_path=tmp_path / "admin.db")) as member_client:
             assert member_client.post("/login", json={"member": "Bob", "pin": "1234"}).status_code == 401
+    finally:
+        close(client)
+
+
+# Fix round 1: every admin route, logout replay, removed names, CSP, booking ids, credential, non-ASCII names
+
+def _admin_api_routes():
+    app = create_app(db_path=Path(tempfile.mkdtemp()) / "routes.db")
+    return sorted(
+        (method, route.path)
+        for route in app.routes
+        if getattr(route, "path", "").startswith("/admin/api/")
+        for method in route.methods
+    )
+
+
+ADMIN_API_ROUTES = _admin_api_routes()
+
+
+def test_every_admin_api_route_is_listed_so_the_check_below_covers_them_all():
+    assert len(ADMIN_API_ROUTES) == 9
+
+
+@pytest.mark.parametrize("method,path", ADMIN_API_ROUTES)
+def test_every_admin_api_route_refuses_a_member_session_and_no_session(tmp_path, method, path):
+    url = re.sub(r"\{[^}]+\}", "1", path)
+    with TestClient(create_app(db_path=tmp_path / "a.db")) as client:
+        body = {"name": "Zed", "pin": "1234"}
+        assert client.request(method, url, json=body).status_code == 401
+
+        member_token = member_sign_in(client, "Alice")
+        client.cookies.clear()
+        client.cookies.set("bookings_session", member_token)
+        assert client.request(method, url, json=body).status_code == 401
+
+
+def test_logout_ends_the_admin_session_even_if_the_old_cookie_is_replayed(tmp_path):
+    with TestClient(create_app(db_path=tmp_path / "a.db")) as client:
+        admin_login(client)
+        old_cookie = client.cookies.get(ADMIN_COOKIE)
+        assert client.post("/admin/logout").status_code == 204
+
+        client.cookies.set(ADMIN_COOKIE, old_cookie)
+
+        assert client.get("/admin/api/members").status_code == 401
+
+
+def test_removed_members_and_things_are_absent_from_the_member_lists(tmp_path):
+    with TestClient(create_app(db_path=tmp_path / "a.db")) as client:
+        admin_login(client)
+        bob = next(m for m in client.get("/admin/api/members").json() if m["name"] == "Bob")
+        car = next(t for t in client.get("/admin/api/things").json() if t["name"] == "car")
+        assert client.delete(f"/admin/api/members/{bob['id']}").status_code == 204
+        assert client.delete(f"/admin/api/things/{car['id']}").status_code == 204
+
+        member_token = member_sign_in(client, "Alice")
+        assert "Bob" not in client.get("/members", headers={"Authorization": f"Bearer {member_token}"}).json()
+        assert "car" not in client.get("/things", headers={"Authorization": f"Bearer {member_token}"}).json()
+
+
+def test_the_admin_page_sends_a_content_security_policy(tmp_path):
+    with TestClient(create_app(db_path=tmp_path / "a.db")) as client:
+        policy = client.get("/admin").headers["content-security-policy"]
+
+    assert policy == ADMIN_CSP
+    assert "default-src 'self'" in policy
+    assert "script-src 'self'" in policy
+    assert "'unsafe-inline'" not in policy
+
+
+def test_a_booking_changed_without_members_keeps_its_removed_member(tmp_path):
+    with TestClient(create_app(db_path=tmp_path / "a.db")) as client:
+        member_sign_in(client, "Alice")
+        old = booking_for(client, "Bob", YESTERDAY)
+        admin_login(client)
+        bob = next(m for m in client.get("/admin/api/members").json() if m["name"] == "Bob")
+        assert client.delete(f"/admin/api/members/{bob['id']}").status_code == 204
+
+        changed = client.patch(f"/bookings/{old['id']}", json={"time": "12:00"})
+
+        assert changed.status_code == 200, changed.text
+        assert changed.json()["members"] == ["Bob"]
+
+
+def test_a_re_added_name_does_not_take_over_an_old_booking(tmp_path):
+    with TestClient(create_app(db_path=tmp_path / "a.db")) as client:
+        member_sign_in(client, "Alice")
+        old = booking_for(client, "Bob", YESTERDAY)
+        admin_login(client)
+        bob = next(m for m in client.get("/admin/api/members").json() if m["name"] == "Bob")
+        assert client.delete(f"/admin/api/members/{bob['id']}").status_code == 204
+        assert client.post("/admin/api/members", json={"name": "Bob"}).status_code == 201
+        # The new Bob is busy at 12:00. The old booking, kept for the removed Bob, must not clash with him.
+        new_bob_booking = client.post("/bookings", json={
+            "date": YESTERDAY, "time": "12:00", "title": "New Bob", "members": ["Bob"],
+        })
+        assert new_bob_booking.status_code == 201
+
+        changed = client.patch(f"/bookings/{old['id']}", json={"time": "12:00"})
+
+        assert changed.status_code == 200, changed.text
+
+
+def test_admin_sessions_end_when_the_admin_credential_changes(tmp_path, monkeypatch):
+    db = tmp_path / "a.db"
+    with TestClient(create_app(db_path=db)) as client:
+        admin_login(client)
+        token = client.cookies.get(ADMIN_COOKIE)
+    monkeypatch.setenv("ADMIN_PASSWORD", "changed-pass")
+    with TestClient(create_app(db_path=db)) as client:
+        client.cookies.set(ADMIN_COOKIE, token)
+
+        assert client.get("/admin/api/members").status_code == 401
+        assert admin_login(client, password="changed-pass").status_code == 200
+
+
+def test_an_empty_admin_setting_falls_back_to_the_default(tmp_path, monkeypatch):
+    monkeypatch.setenv("ADMIN_USER", "")
+    monkeypatch.setenv("ADMIN_PASSWORD", "")
+    with TestClient(create_app(db_path=tmp_path / "a.db")) as client:
+        assert admin_login(client, "admin", "admin").status_code == 200
+
+
+def test_names_are_unique_case_insensitively_beyond_ascii(tmp_path):
+    client = admin_client(tmp_path)
+    try:
+        assert client.post("/admin/api/members", json={"name": "Émile"}).status_code == 201
+        assert client.post("/admin/api/members", json={"name": "émile"}).status_code == 409
+        assert client.post("/admin/api/members", json={"name": "ÉMILE"}).status_code == 409
+        assert client.post("/admin/api/things", json={"name": "Straße"}).status_code == 201
+        assert client.post("/admin/api/things", json={"name": "STRASSE"}).status_code == 409
+    finally:
+        close(client)
+
+
+def test_a_booking_names_a_non_ascii_member_in_any_case(tmp_path):
+    client = admin_client(tmp_path)
+    try:
+        client.post("/admin/api/members", json={"name": "Émile"})
+        with TestClient(create_app(db_path=tmp_path / "admin.db")) as member_client:
+            member_sign_in(member_client, "Alice")
+            reply = member_client.post("/bookings", json={
+                "date": TOMORROW, "time": "10:00", "title": "Tea", "members": ["ÉMILE"],
+            })
+
+        assert reply.status_code == 201
+        assert reply.json()["members"] == ["Émile"]
     finally:
         close(client)

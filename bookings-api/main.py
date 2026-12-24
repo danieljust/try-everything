@@ -31,7 +31,10 @@ STATIC_DIR = Path(__file__).parent / "static"  # the admin panel's page, script 
 DEFAULT_ADMIN_USER = "admin"  # local development only: set ADMIN_USER and ADMIN_PASSWORD before any other use
 DEFAULT_ADMIN_PASSWORD = "admin"
 ADMIN_COOKIE = "bookings_admin_session"
-ADMIN_CSP = "default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; frame-ancestors 'none'"
+ADMIN_CSP = (
+    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; "
+    "frame-ancestors 'none'"
+)
 ADMIN_KEY = "admin"  # the wrong-try count for the admin password; Member keys start with "member:"
 DEFAULT_CORS_ORIGINS = "http://localhost:5173"  # a Vite dev server
 DEFAULT_DURATION = 30  # minutes
@@ -247,39 +250,6 @@ class AdminThing(BaseModel):
     name: str
 
 
-RowId = Annotated[int, PathParam(ge=1, le=MAX_ID, description="The id of a Member or Thing")]
-
-
-class AdminLogin(BaseModel):
-    username: str = Field(max_length=200)
-    password: str = Field(max_length=200)
-
-
-class AdminSignedIn(BaseModel):
-    signed_in: bool
-
-
-class AdminName(BaseModel):
-    """A Member's or Thing's name, as the admin panel sends it."""
-
-    name: Name
-
-
-class AdminPin(BaseModel):
-    pin: Pin
-
-
-class AdminMember(BaseModel):
-    id: int
-    name: str
-    has_pin: bool
-
-
-class AdminThing(BaseModel):
-    id: int
-    name: str
-
-
 @dataclass
 class PinFailures:
     """Tries for one Member: when the window started, wrong PINs so far, tries being checked, and any lock."""
@@ -293,8 +263,10 @@ class PinFailures:
 def create_app(db_path: Path | str | None = None, clock: Callable[[], float] = time.monotonic) -> FastAPI:
     db_path = Path(db_path or os.environ.get("BOOKINGS_DB") or DEFAULT_DB)
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    admin_user = os.environ.get("ADMIN_USER", DEFAULT_ADMIN_USER)
-    admin_password = os.environ.get("ADMIN_PASSWORD", DEFAULT_ADMIN_PASSWORD)
+    admin_user = os.environ.get("ADMIN_USER") or DEFAULT_ADMIN_USER  # an empty setting means the default
+    admin_password = os.environ.get("ADMIN_PASSWORD") or DEFAULT_ADMIN_PASSWORD
+    # Fingerprint of the admin credential: sessions made under another one are refused.
+    credential = hashlib.scrypt(f"{admin_user}\0{admin_password}".encode(), salt=b"bookings-admin", **SCRYPT).hex()
     failures: dict[str, PinFailures] = {}  # in memory: a restart clears the locks
     failures_lock = threading.Lock()
 
@@ -334,7 +306,10 @@ def create_app(db_path: Path | str | None = None, clock: Callable[[], float] = t
             "CREATE TABLE IF NOT EXISTS sessions ("
             "token_hash TEXT PRIMARY KEY, member_id INTEGER NOT NULL REFERENCES members(id))"
         )
-        db.execute("CREATE TABLE IF NOT EXISTS admin_sessions (token_hash TEXT PRIMARY KEY)")
+        # A session is valid only while its credential (the admin username and password) is the one now set.
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS admin_sessions (token_hash TEXT PRIMARY KEY, credential TEXT NOT NULL)"
+        )
         for link in (BOOKING_MEMBERS, BOOKING_THINGS):
             db.execute(
                 f"CREATE TABLE IF NOT EXISTS {link} ("
@@ -447,10 +422,7 @@ def create_app(db_path: Path | str | None = None, clock: Callable[[], float] = t
         matched = False
         try:
             with connect() as db:
-                row = db.execute(
-                    "SELECT id, name, pin_salt, pin_hash FROM members WHERE name = ? AND removed = 0",
-                    (login.member,),
-                ).fetchone()
+                row = find_live(db, MEMBERS, login.member)  # names match in any case, in any alphabet
             if row is not None and row["pin_hash"] is not None:
                 matched = pin_matches(login.pin, row["pin_salt"], row["pin_hash"])
             else:
@@ -569,12 +541,20 @@ def create_app(db_path: Path | str | None = None, clock: Callable[[], float] = t
                 wanted = NewBooking.model_validate(merged)
             except ValidationError as error:
                 return invalid_body(error)
-            member_ids, unknown = lookup(db, MEMBERS, wanted.members)
-            if unknown:
-                return unknown_name("members", unknown)
-            thing_ids, unknown = lookup(db, THINGS, wanted.things)
-            if unknown:
-                return unknown_name("things", unknown)
+            # Members and things not sent keep their stored ids, so a removed one stays, and a name added again
+            # later cannot take the booking over.
+            if "members" in changes.model_fields_set:
+                member_ids, unknown = lookup(db, MEMBERS, wanted.members)
+                if unknown:
+                    return unknown_name("members", unknown)
+            else:
+                member_ids = members
+            if "things" in changes.model_fields_set:
+                thing_ids, unknown = lookup(db, THINGS, wanted.things)
+                if unknown:
+                    return unknown_name("things", unknown)
+            else:
+                thing_ids = things
             clash = clash_for(db, wanted.date, wanted.time, wanted.duration, member_ids, thing_ids, ignore=booking_id)
             if clash is not None:
                 return clash
@@ -695,7 +675,8 @@ def create_app(db_path: Path | str | None = None, clock: Callable[[], float] = t
         if token:
             with connect() as db:
                 row = db.execute(
-                    "SELECT 1 FROM admin_sessions WHERE token_hash = ?", (token_digest(token),)
+                    "SELECT 1 FROM admin_sessions WHERE token_hash = ? AND credential = ?",
+                    (token_digest(token), credential),
                 ).fetchone()
             if row is not None:
                 return
@@ -731,7 +712,9 @@ def create_app(db_path: Path | str | None = None, clock: Callable[[], float] = t
 
         token = secrets.token_urlsafe(32)
         with connect() as db:
-            db.execute("INSERT INTO admin_sessions (token_hash) VALUES (?)", (token_digest(token),))
+            db.execute(
+                "INSERT INTO admin_sessions (token_hash, credential) VALUES (?, ?)", (token_digest(token), credential)
+            )
         response.set_cookie(
             ADMIN_COOKIE, token, httponly=True, samesite="strict", secure=request.url.scheme == "https",
         )
@@ -796,6 +779,7 @@ def create_app(db_path: Path | str | None = None, clock: Callable[[], float] = t
         """Sets the Member's PIN, ends their sessions and clears any lock on them."""
         salt = secrets.token_bytes(16)
         with connect() as db:
+            db.execute("BEGIN IMMEDIATE")  # the booking check and the write see the same bookings
             row = live_row(db, MEMBERS, member_id)
             if row is None:
                 return no_such("member")
@@ -815,6 +799,7 @@ def create_app(db_path: Path | str | None = None, clock: Callable[[], float] = t
                 dependencies=[Depends(admin_signed_in)])
     def admin_remove_member(member_id: RowId) -> Response | JSONResponse:
         with connect() as db:
+            db.execute("BEGIN IMMEDIATE")  # the booking check and the removal see the same bookings
             row = live_row(db, MEMBERS, member_id)
             if row is None:
                 return no_such("member")
@@ -870,6 +855,7 @@ def create_app(db_path: Path | str | None = None, clock: Callable[[], float] = t
                 dependencies=[Depends(admin_signed_in)])
     def admin_remove_thing(thing_id: RowId) -> Response | JSONResponse:
         with connect() as db:
+            db.execute("BEGIN IMMEDIATE")  # the booking check and the removal see the same bookings
             row = live_row(db, THINGS, thing_id)
             if row is None:
                 return no_such("thing")
@@ -883,6 +869,11 @@ def create_app(db_path: Path | str | None = None, clock: Callable[[], float] = t
 
 MEMBERS, THINGS = "members", "things"
 BOOKING_MEMBERS, BOOKING_THINGS = "booking_members", "booking_things"
+
+
+def name_key(name: str) -> str:
+    """The form in which names are compared: casefolded, so case does not matter in any alphabet."""
+    return name.casefold()
 
 
 def member_key(name: str) -> str:
@@ -900,12 +891,20 @@ def live_row(db, table: str, item_id: int):
     return db.execute(f"SELECT id, name FROM {table} WHERE id = ? AND removed = 0", (item_id,)).fetchone()
 
 
+def live_rows(db, table: str):
+    """The Members or Things not removed. Names are compared in Python, by name_key."""
+    return db.execute(f"SELECT * FROM {table} WHERE removed = 0 ORDER BY id").fetchall()
+
+
+def find_live(db, table: str, name: str):
+    """The live row whose name is the same as ``name`` in every alphabet, or None."""
+    return next((row for row in live_rows(db, table) if name_key(row["name"]) == name_key(name)), None)
+
+
 def name_taken(db, table: str, name: str, ignore: int | None = None) -> bool:
     """Whether a live Member or Thing already has this name, in any case, other than the one ``ignore``."""
-    row = db.execute(
-        f"SELECT id FROM {table} WHERE name = ? AND removed = 0 AND id != ?", (name, ignore or 0)
-    ).fetchone()
-    return row is not None
+    other = find_live(db, table, name)
+    return other is not None and other["id"] != ignore
 
 
 def upcoming_booking_with(db, link_table: str, item_id: int) -> bool:
@@ -939,7 +938,7 @@ def lookup(db, table: str, names: list[str]):
     """
     found = {}
     for name in names:
-        row = db.execute(f"SELECT id, name FROM {table} WHERE name = ? AND removed = 0", (name,)).fetchone()
+        row = find_live(db, table, name)
         if row is None:
             return None, name
         found[row["id"]] = row["name"]

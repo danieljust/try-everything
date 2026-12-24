@@ -11,6 +11,11 @@ function show(section) {
   panel.hidden = section !== "panel";
 }
 
+function signedOut() {
+  show("sign-in");
+  say("Sign in to the admin panel. If you were signed in, your session has ended.");
+}
+
 function say(message) {
   statusLine.textContent = message;
 }
@@ -56,7 +61,7 @@ function listItem(name, note, actions) {
 
 async function loadMembers() {
   const reply = await call("GET", "/api/members");
-  if (reply.status === 401) return show("sign-in");
+  if (reply.status === 401) return signedOut();
   show("panel");
   const list = document.getElementById("members-list");
   list.replaceChildren();
@@ -71,7 +76,7 @@ async function loadMembers() {
 
 async function loadThings() {
   const reply = await call("GET", "/api/things");
-  if (reply.status === 401) return show("sign-in");
+  if (reply.status === 401) return signedOut();
   const list = document.getElementById("things-list");
   list.replaceChildren();
   for (const thing of await reply.json()) {
