@@ -49,6 +49,12 @@ Tests go through the HTTP API with a temporary database. They never touch `data/
 
 `tests/test_week_browser.py` does the same for the week view, at desktop width and at 390px. It clicks every button and control, fixes the browser's clock to a known week, and fails on any console or page error that is not an expected refusal. `tests/test_week_view.py` checks what the server sends for `/` and the rules the page's files follow.
 
+`tests/test_voice_browser.py` clicks Talk, Stop talking and Mute replies in Chrome, at desktop and at 390px, against a stand-in speech model and a stand-in router. Chrome's fake microphone does not answer headless, so the microphone there is a tone from the page's own audio graph, which MediaRecorder encodes as it would a microphone. `speechSynthesis` is replaced by a stub that records what would be read aloud, and with which voice. The test covers the refusals (no https, refused or missing microphone, no recorder, empty and unreadable recordings), sign-out releasing the microphone, and replies that are not read aloud without a local voice.
+
+`tests/test_speech.py` and `tests/test_transcribe.py` test the recording path: decoding, the length and size limits, one model load for all callers, that nothing is written to disk or logged, and that a recording is never sent to the router. One test transcribes words spoken by macOS `say` with the real base.en model from the cache; it is skipped when the model is not there.
+
+`tests/test_lan.py` checks that a phone reaches the week view and sign-in, that the admin panel answers only to the laptop while the password is the default (forwarded headers do not count), and that only `ca.crt` is ever served from `tls/`. `tests/test_tls_script.py` runs `make_certificate.sh` in a temporary folder and checks the chain with the system openssl, the names, the lifetime and the file modes.
+
 `tests/test_commands.py` tests typed commands at the router seam: a stand-in router records every request, and a fake Langfuse records every trace. The privacy test runs real Presidio and a real HTTP stand-in router, and asserts that no Member name is in anything sent. `tests/test_commands_browser.py` clicks every command control in Chrome against a stand-in router. The test environment never reaches a real router or Langfuse, even when this machine has their keys: `tests/conftest.py` points the router at a closed port, removes the Langfuse keys, and reads no `.env` file.
 
 ## API
@@ -329,7 +335,10 @@ The family's web page. With the server running, open http://127.0.0.1:8000/ in a
 - **Cancel booking** asks first, and removes the Booking for everyone. **Drop out** leaves a Booking you are in, and the rest of its Members keep it. Edit and Cancel show for the Members of a Booking and the Member who made it. Drop out shows only for Members of it.
 - Typed values in the New booking form and in an open edit form are kept when the week changes, when you press Only mine, or when the page refreshes. A button is switched off while its request is sent. A failed request (no connection, or the server refusing it) is shown in a message next to what you were doing, and the week stays as it was.
 
-The server still listens on `127.0.0.1`, so only this machine can open the page. Phones on home Wi-Fi are not set up yet.
+The server still listens on `127.0.0.1`, so only this machine can open the page. To use it from a phone on home Wi-Fi, see **Phones on home Wi-Fi** below.
+
+- **Talk** records a command by voice. Tap it to start and tap **Stop talking** to finish. The laptop turns the recording into text, which goes into the box and through the same flow as a typed command, so **Confirm** is still asked for. A recording stops by itself after 60 seconds. If there is no microphone, the browser has refused it, or the page is not https, the reply says so and nothing is sent.
+- **Mute replies** turns off reading aloud. Replies to a spoken command are read aloud with a voice on this device, and shown either way. With no voice on this device, replies are shown only, and the page says so. Typed commands are never read aloud.
 
 ## Typed commands
 
@@ -352,6 +361,59 @@ A Member types a command in plain English, in the week view's **Ask the agent** 
 **Langfuse.** Set `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` (and `LANGFUSE_BASE_URL` for a self-hosted server) to trace. Each model call is traced with only the masked request and the masked reply. Restored text and exception messages are never traced. Without the keys nothing is traced.
 
 **Settings.** The backend reads `bookings-api/.env` when it starts, if the file is there, and the real environment wins over it. `BOOKINGS_ENV_FILE` points it at another file. Proposals are kept in memory, so a restart drops them, and nothing is changed by a dropped proposal.
+
+## Phones on home Wi-Fi
+
+Phones reach the server over https on the home Wi-Fi, with a certificate this laptop makes for itself. Browsers allow the microphone only on https pages, so Talk needs this set-up. Nothing goes to the internet: the certificate authority (CA) is made and kept on this laptop.
+
+**Development values.** The start Members' PIN `1234` and the admin panel's `admin` / `admin` are for local development only. Anyone on the home Wi-Fi who knows them can sign in as those Members or open the admin panel. Set `ADMIN_USER` and `ADMIN_PASSWORD` before any other use, and set the Members' PINs in the admin panel.
+
+**The admin panel is for this laptop only while its password is the default.** `/admin` and `/admin/api` answer only to requests that come from this laptop itself, and say so to a phone (`403`). Forwarded headers are never trusted. Once `ADMIN_PASSWORD` is changed, the panel answers on the Wi-Fi too, behind its own sign-in.
+
+**1. Find the laptop's address and name** (on the laptop, on the home Wi-Fi):
+
+```bash
+ipconfig getifaddr en0                 # the Wi-Fi address, e.g. 192.168.1.20
+scutil --get LocalHostName             # the name, so the address is <name>.local
+```
+
+If `en0` prints nothing, use the Wi-Fi network's address from System Settings. Phones use the address, so give the laptop a fixed one in the router if it changes.
+
+**2. Make the certificates** (once, and again when the address changes; the CA is kept, so phones keep trusting it):
+
+```bash
+cd bookings-api
+./make_certificate.sh 192.168.1.20 bookings-laptop.local
+```
+
+This writes four files into the git-ignored `bookings-api/tls/` folder: `ca.key` and `server.key` (mode `0600`, never served), `ca.crt` and `server.crt`. The server certificate is for the address, `localhost` and the name, and lasts 397 days. It prints the CA's SHA-256 fingerprint; keep it to check the phone against.
+
+**3. Start the server on the Wi-Fi:**
+
+```bash
+./start_lan.sh                         # https://192.168.1.20:8443/ on the Wi-Fi, https://localhost:8443/ here
+```
+
+The server reads no forwarded headers and is started with `--no-proxy-headers`. Stop it with Ctrl-C. The Terminal window must stay open while the family uses it.
+
+**4a. iPhone (Safari)**
+
+1. Open `https://192.168.1.20:8443/ca.crt`. Safari warns that the connection is not private, because the CA is not trusted yet. Choose **Show Details**, then **visit this website**, once, to download the CA. Tap **Allow** when asked to download the profile.
+2. Settings, **General**, **VPN & Device Management**: open the downloaded profile **Family Bookings local CA** and tap **Install**. Enter the passcode.
+3. Settings, **General**, **About**, **Certificate Trust Settings**: turn on full trust for **Family Bookings local CA**.
+4. Open `https://192.168.1.20:8443/` in Safari. It opens without a warning. Sign in with a Member's PIN. The first tap of **Talk** asks for the microphone: allow it.
+
+**4b. Android (Chrome)**
+
+1. Open `https://192.168.1.20:8443/ca.crt`. Chrome shows a warning, because the CA is not trusted yet. Choose **Advanced**, then **Proceed**, once. The file `ca.crt` downloads.
+2. Settings, **Security** (on some phones **Security & privacy**), **More security settings**, **Encryption & credentials**, **Install a certificate**, **CA certificate**. Choose **Install anyway** and pick `ca.crt` from Downloads. Menu names differ by Android version and maker.
+3. Open `https://192.168.1.20:8443/`. It opens without a warning. Sign in. The first tap of **Talk** asks for the microphone: allow it.
+
+Check the CA when you install it: if the phone shows the certificate's details, its SHA-256 fingerprint must match the one `make_certificate.sh` printed. The first download happens over a connection the phone cannot check yet, so do it on the home Wi-Fi only.
+
+**What Talk does with the voice.** The phone records the command and sends the recording to this laptop only. The laptop turns it into text with faster-whisper's `base.en` model, which is in the local Hugging Face cache and is not downloaded by the app. The recording is held in memory, is never written to disk or logged, and is not sent to any remote service. Recordings are limited to 5 MB and 60 seconds. The text then goes through the command flow, so the masking and the Confirm step are the same as for a typed command.
+
+**Limits.** Speech is English only. Replies are read aloud only with a voice on the device that speaks them: a voice that sends the text to a remote service is never used. The certificate lasts 397 days; make a new one before it runs out.
 
 ## Seed script
 
@@ -383,6 +445,7 @@ Set these as environment variables before starting the server.
 | `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY` | none | Both are needed to trace typed commands. Without them nothing is traced. |
 | `LANGFUSE_BASE_URL` | `https://cloud.langfuse.com` | Where the traces go. |
 | `BOOKINGS_ENV_FILE` | `.env` in this folder | The file read at start-up for the settings above. Environment variables win over it. |
+| `BOOKINGS_TLS_FOLDER` | `tls/` in this folder | Where `make_certificate.sh` put the certificates. Only `ca.crt` is served, at `/ca.crt`. |
 
 ## Not included
 

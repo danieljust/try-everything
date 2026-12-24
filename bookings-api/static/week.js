@@ -23,6 +23,9 @@ const state = {
   drafts: new Map(),  // booking id -> what was typed in its open edit form, kept across reloads
   newChoicesReady: false,
   proposal: null,  // the id of a command change waiting for Confirm or Cancel
+  spoken: false,  // the command on screen came from Talk: its replies are read aloud
+  nextSpoken: false,  // set just before a transcript is sent, so the command it makes is marked spoken
+  muted: false,  // Mute replies: replies are shown, not read aloud
   ticket: 0,   // a newer week load makes older replies stale
   session: 0,  // a sign-in or sign-out makes every load still in flight stale
 };
@@ -119,6 +122,7 @@ async function guard(control, action) {
 
 function showSignIn(message) {
   state.session += 1;
+  abandonTalking();
   state.me = null;
   state.days = [];
   state.drafts.clear();
@@ -149,6 +153,7 @@ function enterApp(name) {
   $("app").hidden = false;
   say("");
   clearCommand();
+  updateSpeechNote();
   loadWeek();
 }
 
@@ -678,27 +683,76 @@ newForm.addEventListener("submit", (event) => {
 });
 
 // The command box. A command gets either an answer, or a proposal that changes nothing until Confirm.
-const COMMAND_CONTROLS = ["command-send", "command-confirm", "command-cancel"];
+const COMMAND_CONTROLS = ["command-send", "command-confirm", "command-cancel", "talk"];
 
 // Forgets the typed command, its reply and any proposal: used on sign-out and when another Member signs in.
 function clearCommand() {
   state.proposal = null;
+  state.spoken = false;
+  state.nextSpoken = false;
+  stopSpeaking();
   $("command-form").elements.text.value = "";
   $("command-reply").textContent = "";
   $("command-understood").textContent = "";
   $("command-proposal").hidden = true;
 }
 
+// A reply to a command: shown, and read aloud when the command was spoken.
 function showCommandMessage(message) {
+  $("command-reply").textContent = message;
+  if (state.spoken) speakReply(message);
+}
+
+// A message about the page or the microphone, not a reply: shown only.
+function showNotice(message) {
   $("command-reply").textContent = message;
 }
 
 function showProposal(proposal) {
   state.proposal = proposal.id;
   $("command-reply").textContent = "";
-  $("command-understood").textContent = `${proposal.understood} Nothing changes until you confirm.`;
+  const understood = `${proposal.understood} Nothing changes until you confirm.`;
+  $("command-understood").textContent = understood;
   $("command-proposal").hidden = false;
+  if (state.spoken) speakReply(understood);
 }
+
+// Replies are read aloud only with a voice on this device (localService). Any other voice would send the text,
+// with the names in it, to a remote service, so without a local voice replies are shown only.
+function localVoice() {
+  if (!("speechSynthesis" in window)) return null;
+  const local = window.speechSynthesis.getVoices().filter((voice) => voice.localService === true);
+  return local.find((voice) => /^en/i.test(voice.lang)) || local[0] || null;
+}
+
+function speakReply(text) {
+  const voice = localVoice();
+  if (!voice || state.muted) return;
+  const utterance = new SpeechSynthesisUtterance(text);
+  utterance.voice = voice;
+  utterance.lang = voice.lang;
+  window.speechSynthesis.cancel();
+  window.speechSynthesis.speak(utterance);
+}
+
+function stopSpeaking() {
+  if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+}
+
+function updateSpeechNote() {
+  $("speech-note").hidden = localVoice() !== null;
+}
+
+function setMuted(muted) {
+  state.muted = muted;
+  const button = $("mute-replies");
+  button.setAttribute("aria-pressed", String(muted));
+  button.textContent = muted ? "Unmute replies" : "Mute replies";
+  if (muted) stopSpeaking();
+}
+
+$("mute-replies").addEventListener("click", () => setMuted(!state.muted));
+if ("speechSynthesis" in window) window.speechSynthesis.onvoiceschanged = updateSpeechNote;
 
 // Every command control is off while one request is in flight, so nothing is sent twice.
 async function whileCommandBusy(action) {
@@ -714,6 +768,9 @@ async function whileCommandBusy(action) {
 $("command-form").addEventListener("submit", (event) => {
   event.preventDefault();
   const form = event.currentTarget;
+  // A transcript from Talk is marked spoken; a typed command is not, and a new command sets this afresh.
+  state.spoken = state.nextSpoken;
+  state.nextSpoken = false;
   whileCommandBusy(async () => {
     const session = state.session;
     // A new command replaces the old proposal, which then cannot be confirmed from this page.
@@ -779,6 +836,181 @@ $("command-cancel").addEventListener("click", () => {
     showCommandMessage(reply.ok ? (await reply.json()).answer : await reasonFrom(reply));
   });
 });
+
+// Talk: tap to start, tap to stop. The recording goes to the laptop, which turns it into text; the text goes into the
+// command box and through the same flow as typed commands, so a proposal still waits for Confirm.
+const MAX_TALK_MS = 60000;  // the laptop takes at most 60 seconds of recording
+const NOT_SECURE = "Talking needs the secure (https) address of this app. Type the command instead.";
+const NO_RECORDER = "This browser cannot record here. Type the command instead.";
+const MIC_BLOCKED = "The microphone is blocked for this site. Allow it in the browser settings, then tap Talk again, " +
+  "or type the command.";
+const NO_MIC = "No microphone was found on this device. Type the command instead.";
+const MIC_FAILED = "The microphone could not be opened. Type the command instead.";
+const NOTHING_HEARD = "Nothing was heard. Tap Talk and speak again.";
+const talk = { recorder: null, stream: null, chunks: [], timer: null, starting: false, discard: false, type: "" };
+
+function talkButton() {
+  return $("talk");
+}
+
+function setTalkButton(recording) {
+  const button = talkButton();
+  button.textContent = recording ? "Stop talking" : "Talk";
+  button.setAttribute("aria-pressed", String(recording));
+}
+
+// The first type this browser records, preferring what the laptop's model reads best. Empty means the browser's own.
+function recordingType() {
+  if (typeof MediaRecorder === "undefined" || typeof MediaRecorder.isTypeSupported !== "function") return "";
+  return ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"].find((type) => MediaRecorder.isTypeSupported(type)) || "";
+}
+
+// The microphone is released at once after a recording, on sign-out and when the page is left.
+function releaseMicrophone() {
+  if (talk.stream) talk.stream.getTracks().forEach((track) => track.stop());
+  talk.stream = null;
+}
+
+function microphoneProblem(error) {
+  const name = error && error.name;
+  if (name === "NotAllowedError" || name === "SecurityError") return MIC_BLOCKED;
+  if (name === "NotFoundError" || name === "OverconstrainedError") return NO_MIC;
+  return MIC_FAILED;
+}
+
+async function startTalking() {
+  if (talk.recorder || talk.starting) return;
+  if (!window.isSecureContext) {
+    showNotice(NOT_SECURE);
+    return;
+  }
+  if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== "function" ||
+      typeof MediaRecorder === "undefined") {
+    showNotice(NO_RECORDER);
+    return;
+  }
+  const session = state.session;
+  talk.starting = true;
+  talkButton().disabled = true;
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch (error) {
+    talk.starting = false;
+    talkButton().disabled = false;
+    showNotice(microphoneProblem(error));
+    return;
+  }
+  talk.starting = false;
+  talkButton().disabled = false;
+  if (session !== state.session) {  // signed out while the browser asked for the microphone
+    stream.getTracks().forEach((track) => track.stop());
+    return;
+  }
+  const type = recordingType();
+  let recorder;
+  try {
+    recorder = type ? new MediaRecorder(stream, { mimeType: type }) : new MediaRecorder(stream);
+  } catch (error) {
+    stream.getTracks().forEach((track) => track.stop());
+    showNotice(NO_RECORDER);
+    return;
+  }
+  talk.stream = stream;
+  talk.recorder = recorder;
+  talk.chunks = [];
+  talk.type = type;
+  talk.discard = false;
+  recorder.addEventListener("dataavailable", (event) => {
+    if (event.data && event.data.size > 0) talk.chunks.push(event.data);
+  });
+  recorder.addEventListener("stop", finishTalking);
+  recorder.start();
+  setTalkButton(true);
+  showNotice("Listening. Tap Stop talking when you are done.");
+  talk.timer = setTimeout(() => {
+    showNotice("Recording stopped at 60 seconds.");
+    stopTalking();
+  }, MAX_TALK_MS);
+}
+
+function stopTalking() {
+  clearTimeout(talk.timer);
+  talk.timer = null;
+  if (talk.recorder && talk.recorder.state === "recording") talk.recorder.stop();
+}
+
+// The recorder has stopped: release the microphone, then send what was said unless it was abandoned.
+function finishTalking() {
+  const recorder = talk.recorder;
+  const chunks = talk.chunks;
+  talk.recorder = null;
+  talk.chunks = [];
+  releaseMicrophone();
+  setTalkButton(false);
+  if (talk.discard || !recorder) return;
+  const blob = new Blob(chunks, { type: recorder.mimeType || talk.type || "audio/webm" });
+  sendRecording(blob);
+}
+
+// Stops and throws away a recording in progress: used on sign-out and when the page is left.
+function abandonTalking() {
+  talk.discard = true;
+  clearTimeout(talk.timer);
+  talk.timer = null;
+  if (talk.recorder && talk.recorder.state === "recording") talk.recorder.stop();
+  releaseMicrophone();
+  talk.recorder = null;
+  talk.chunks = [];
+  setTalkButton(false);
+}
+
+async function transcribe(blob) {
+  try {
+    const reply = await fetch("/transcribe", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": blob.type },
+      body: blob,
+    });
+    return { ok: reply.ok, status: reply.status, json: () => reply.json() };
+  } catch (error) {
+    return { ok: false, status: 0, json: async () => ({}) };
+  }
+}
+
+async function sendRecording(blob) {
+  const session = state.session;
+  const reply = await whileCommandBusy(() => transcribe(blob));
+  if (session !== state.session) return;
+  if (reply.status === 401) {
+    showSignIn(SESSION_ENDED);
+    return;
+  }
+  if (!reply.ok) {
+    showNotice(await reasonFrom(reply));
+    return;
+  }
+  const text = String((await reply.json()).text || "").trim();
+  if (!text) {
+    showNotice(NOTHING_HEARD);
+    return;
+  }
+  const form = $("command-form");
+  form.elements.text.value = text;  // the transcript goes into the box, and through the command flow from here
+  state.nextSpoken = true;
+  form.requestSubmit();
+}
+
+talkButton().addEventListener("click", () => {
+  if (talk.recorder && talk.recorder.state === "recording") {
+    stopTalking();
+  } else {
+    startTalking();
+  }
+});
+
+window.addEventListener("pagehide", abandonTalking);
 
 window.addEventListener("focus", refreshWhenBackInView);
 document.addEventListener("visibilitychange", () => {

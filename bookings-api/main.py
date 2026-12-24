@@ -24,16 +24,24 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 from pydantic import (
     AfterValidator, BaseModel, ConfigDict, Field, StringConstraints, StrictInt, TypeAdapter, ValidationError,
     model_validator,
 )
 
 import commands
+import speech
 
 DEFAULT_DB = Path(__file__).parent / "data" / "bookings.db"
 DEFAULT_ENV_FILE = Path(__file__).parent / ".env"  # read at start-up when present; real environment settings win
 STATIC_DIR = Path(__file__).parent / "static"  # the admin panel's page, script and style
+TLS_DIR = Path(__file__).parent / "tls"  # made by make_certificate.sh; git-ignored; only ca.crt is ever served
+LOOPBACK = {"127.0.0.1", "::1"}  # the laptop itself; forwarded headers are never looked at
+ADMIN_FROM_LAPTOP_ONLY = (
+    "The admin panel opens only on this computer while the admin password is the default. "
+    "Set ADMIN_PASSWORD first."
+)
 DEFAULT_ADMIN_USER = "admin"  # local development only: set ADMIN_USER and ADMIN_PASSWORD before any other use
 DEFAULT_ADMIN_PASSWORD = "admin"
 ADMIN_COOKIE = "bookings_admin_session"
@@ -304,15 +312,19 @@ def create_app(
     clock: Callable[[], float] = time.monotonic,
     router: Callable[[dict], dict] | None = None,
     tracer=None,
+    transcriber=None,
 ) -> FastAPI:
     """The app. ``router`` and ``tracer`` default to the real model router and Langfuse, set from the environment;
-    tests pass stand-ins. Without a tracer (no Langfuse keys), nothing is traced."""
+    ``transcriber`` defaults to the laptop's speech model. Tests pass stand-ins. Without a tracer (no Langfuse keys),
+    nothing is traced."""
     load_dotenv(os.environ.get("BOOKINGS_ENV_FILE") or DEFAULT_ENV_FILE, override=False)
     db_path = Path(db_path or os.environ.get("BOOKINGS_DB") or DEFAULT_DB)
     db_path.parent.mkdir(parents=True, exist_ok=True)
     router_url, router_key, command_model = commands.router_settings()
     call_router = router or (lambda body: commands.post_router(router_url, router_key, body))
     tracer = tracer if tracer is not None else commands.tracer_from_env()
+    transcribe = transcriber if transcriber is not None else speech.Transcriber()
+    tls_folder = Path(os.environ.get("BOOKINGS_TLS_FOLDER") or TLS_DIR)
     proposals: dict[str, Proposal] = {}  # in memory: a restart drops the proposals, so nothing is changed by them
     proposals_lock = threading.Lock()
     admin_user = os.environ.get("ADMIN_USER") or DEFAULT_ADMIN_USER  # an empty setting means the default
@@ -386,6 +398,17 @@ def create_app(
     app = FastAPI(title="Bookings")
     origins = os.environ.get("CORS_ORIGINS", DEFAULT_CORS_ORIGINS)
     listed = [o.strip() for o in origins.split(",") if o.strip() and o.strip() != "*"]  # a wildcard never allowed
+    @app.middleware("http")
+    async def admin_from_this_computer_only(request: Request, call_next):
+        # While the admin password is the default, the panel answers only to the laptop itself. The address is the
+        # connection's own; forwarded headers are never trusted, so a phone cannot claim to be the laptop.
+        path = request.scope["path"]
+        if (path == "/admin" or path.startswith("/admin/")) and admin_password == DEFAULT_ADMIN_PASSWORD:
+            address = request.client.host if request.client else None
+            if address not in LOOPBACK:
+                return JSONResponse(status_code=403, content={"detail": ADMIN_FROM_LAPTOP_ONLY})
+        return await call_next(request)
+
     app.add_middleware(
         CORSMiddleware,
         allow_origins=listed,
@@ -1043,6 +1066,51 @@ def create_app(
     def cancel_command(proposal_id: str, member: Member = Depends(signed_in)) -> CommandAnswer:
         take_proposal(proposal_id, member)
         return CommandAnswer(answer=f"Cancelled. {commands.NOTHING_CHANGED}")
+
+    @app.post("/transcribe", responses={
+        401: {"description": "Not signed in."},
+        413: {"description": "The recording is larger than the limit."},
+        415: {"description": "The body is not audio."},
+        422: {"description": "The recording is empty, cannot be read, or is longer than the limit."},
+        503: {"description": "Speech is not set up on this laptop, or could not be done right now."},
+    })
+    async def transcribe_recording(request: Request, member: Member = Depends(signed_in)) -> JSONResponse:
+        """The raw recording a phone browser made. It is turned into text here and nowhere else; it is not kept."""
+        too_large = JSONResponse(status_code=413, content={
+            "detail": f"The recording is too large. The limit is {speech.MAX_AUDIO_BYTES // (1024 * 1024)} MB."})
+        media = request.headers.get("content-type", "").split(";")[0].strip().lower()
+        if not media.startswith("audio/"):
+            return JSONResponse(status_code=415, content={
+                "detail": "Send the recording as audio, for example audio/webm or audio/mp4."})
+        declared = request.headers.get("content-length", "")
+        if declared.isdigit() and int(declared) > speech.MAX_AUDIO_BYTES:
+            return too_large
+        data = bytearray()
+        async for chunk in request.stream():
+            data.extend(chunk)
+            if len(data) > speech.MAX_AUDIO_BYTES:
+                return too_large
+        if not data:
+            return JSONResponse(status_code=422, content={"detail": "The recording is empty. Try again."})
+        try:
+            text = await run_in_threadpool(transcribe, bytes(data))
+        except (speech.RecordingUnreadable, speech.RecordingTooLong) as problem:
+            return JSONResponse(status_code=422, content={"detail": str(problem)})
+        except speech.SpeechUnavailable as problem:
+            return JSONResponse(status_code=503, content={"detail": str(problem)})
+        except Exception:  # never log or show what went wrong inside: it could hold the recording
+            return JSONResponse(status_code=503, content={
+                "detail": "Speech could not be done right now. Try again, or type the command."})
+        return JSONResponse(content={"text": text})
+
+    @app.get("/ca.crt", include_in_schema=False, responses={404: {"description": "No certificate made yet."}})
+    def ca_certificate() -> Response:
+        """The certificate authority that phones trust, and nothing else from the tls folder."""
+        path = tls_folder / "ca.crt"
+        if not path.is_file():
+            return JSONResponse(status_code=404, content={
+                "detail": "No certificate yet. Run make_certificate.sh on this laptop first."})
+        return FileResponse(path, media_type="application/x-x509-ca-cert")
 
     # The week view: plain files from static/, served from this origin only, with the same strict policy as the
     # admin page. Every booking it shows comes from the routes above, signed in with the Member's cookie.
