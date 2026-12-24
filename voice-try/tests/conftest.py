@@ -54,6 +54,12 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+@pytest.fixture(autouse=True)
+def no_member_setting(monkeypatch):
+    """A developer's own .env must not change which member the tests book for."""
+    monkeypatch.delenv("BOOKINGS_MEMBER", raising=False)
+
+
 @pytest.fixture
 def backend(monkeypatch):
     server = StandIn()

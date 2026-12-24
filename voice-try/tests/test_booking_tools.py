@@ -14,7 +14,7 @@ def test_booking_posts_to_the_backend_and_reports_what_was_saved(backend):
 
     result = run_tool("add_booking", json.dumps(LUNCH))
 
-    assert backend.requests == [("POST", "/bookings", LUNCH)]
+    assert backend.requests == [("POST", "/bookings", {**LUNCH, "members": ["Alice"]})]
     assert result == "Booked: 2026-12-24 12:00 Lunch with Stefan (30 minutes, id 7)"
 
 
@@ -24,7 +24,7 @@ def test_a_duration_in_minutes_is_sent_to_the_backend(backend):
 
     result = run_tool("add_booking", arguments)
 
-    assert backend.requests == [("POST", "/bookings", {**LUNCH, "duration": 60})]
+    assert backend.requests == [("POST", "/bookings", {**LUNCH, "duration": 60, "members": ["Alice"]})]
     assert result == "Booked: 2026-12-24 12:00 Lunch with Stefan (60 minutes, id 8)"
 
 
@@ -34,7 +34,7 @@ def test_a_whole_day_is_booked_as_midnight_for_1440_minutes(backend):
 
     result = run_tool("add_booking", json.dumps(whole_day))
 
-    assert backend.requests == [("POST", "/bookings", whole_day)]
+    assert backend.requests == [("POST", "/bookings", {**whole_day, "members": ["Alice"]})]
     assert result == "Booked: 2026-12-24 00:00 Travel to Paris (1440 minutes, id 9)"
 
 
@@ -89,20 +89,28 @@ def test_a_rejected_request_is_reported_with_the_backends_reason(backend, tool, 
 def test_a_booking_that_clashes_is_returned_as_text_naming_the_clashing_booking(backend):
     backend.status = 409
     backend.reply = {
-        "detail": "This overlaps an existing booking.",
-        "clashing_booking": {"id": 3, "time": "11:30", "duration": 60, "title": "Dentist"},
+        "detail": "A member or thing you asked for is busy in an overlapping booking.",
+        "clashing_booking": {
+            "id": 3, "time": "11:30", "duration": 60, "title": "Dentist", "members": ["Alice"], "things": ["car"],
+        },
+        "busy": ["Alice", "car"],
     }
 
     result = run_tool("add_booking", json.dumps(LUNCH))
 
-    assert result == "Error: clashes with Dentist at 11:30 for 60 minutes (id 3), so nothing was booked."
+    assert result == (
+        "Error: clashes with Dentist at 11:30 for 60 minutes (id 3), busy: Alice, car, so nothing was booked."
+    )
 
 
 def test_a_clash_is_not_retried(backend):
     backend.status = 409
     backend.reply = {
-        "detail": "This overlaps an existing booking.",
-        "clashing_booking": {"id": 3, "time": "11:30", "duration": 60, "title": "Dentist"},
+        "detail": "A member or thing you asked for is busy in an overlapping booking.",
+        "clashing_booking": {
+            "id": 3, "time": "11:30", "duration": 60, "title": "Dentist", "members": ["Alice"], "things": [],
+        },
+        "busy": ["Alice"],
     }
 
     run_tool("add_booking", json.dumps(LUNCH))
@@ -191,3 +199,58 @@ def test_an_unexpected_reply_is_an_error_not_a_crash(backend):
     backend.status, backend.reply = 201, {"something": "else"}
 
     assert run_tool("add_booking", json.dumps(LUNCH)).startswith("Error:")
+
+
+# The member a booking is made for comes from the BOOKINGS_MEMBER setting, not from the model.
+
+
+def test_a_booking_is_made_for_alice_when_no_member_is_set(backend):
+    backend.status, backend.reply = 201, LUNCH_SAVED
+
+    run_tool("add_booking", json.dumps(LUNCH))
+
+    assert backend.requests[0][2]["members"] == ["Alice"]
+
+
+def test_a_booking_is_made_for_the_member_named_in_the_setting(backend, monkeypatch):
+    monkeypatch.setenv("BOOKINGS_MEMBER", "Bob")
+    backend.status, backend.reply = 201, {"id": 7, "duration": 30, **LUNCH, "members": ["Bob"]}
+
+    run_tool("add_booking", json.dumps(LUNCH))
+
+    assert backend.requests[0][2]["members"] == ["Bob"]
+
+
+def test_an_empty_member_setting_means_alice(backend, monkeypatch):
+    monkeypatch.setenv("BOOKINGS_MEMBER", "")
+    backend.status, backend.reply = 201, LUNCH_SAVED
+
+    run_tool("add_booking", json.dumps(LUNCH))
+
+    assert backend.requests[0][2]["members"] == ["Alice"]
+
+
+def test_the_member_setting_is_read_when_each_booking_is_made(backend, monkeypatch):
+    backend.status, backend.reply = 201, LUNCH_SAVED
+
+    run_tool("add_booking", json.dumps(LUNCH))
+    monkeypatch.setenv("BOOKINGS_MEMBER", "Bob")
+    run_tool("add_booking", json.dumps(LUNCH))
+
+    assert [body["members"] for _, _, body in backend.requests] == [["Alice"], ["Bob"]]
+
+
+def test_the_booking_tool_still_takes_no_member_argument():
+    (schema,) = [s["function"] for s in TOOL_SCHEMAS if s["function"]["name"] == "add_booking"]
+
+    assert set(schema["parameters"]["properties"]) == {"date", "time", "title", "duration"}
+
+
+def test_a_member_the_backend_does_not_know_is_reported(backend, monkeypatch):
+    monkeypatch.setenv("BOOKINGS_MEMBER", "Carol")
+    backend.status = 422
+    backend.reply = {"detail": [{"type": "value_error", "loc": ["body", "members"], "msg": "unknown member: Carol"}]}
+
+    result = run_tool("add_booking", json.dumps(LUNCH))
+
+    assert result == "Error: the bookings service rejected the request (422): members: unknown member: Carol"

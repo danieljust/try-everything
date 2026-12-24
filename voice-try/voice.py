@@ -43,6 +43,7 @@ KOKORO_MODEL = Path(__file__).parent / "models" / "kokoro-v1.0.onnx"
 KOKORO_VOICES = Path(__file__).parent / "models" / "voices-v1.0.bin"
 VOICE = "af_heart"
 DEFAULT_BOOKINGS_API_URL = "http://127.0.0.1:8000"  # override with BOOKINGS_API_URL
+DEFAULT_BOOKINGS_MEMBER = "Alice"  # override with BOOKINGS_MEMBER: the member every booking from this app is for
 BOOKINGS_TIMEOUT = 10  # seconds
 SYSTEM_PROMPT = (
     "Your answers are read aloud by a text-to-speech voice. Reply in a few short "
@@ -113,12 +114,13 @@ def rejection_reason(error: urllib.error.HTTPError, body) -> str:
 
 
 def clash_text(body) -> str | None:
-    """The 409 reply names the booking already there, so the model can tell the user what clashed."""
+    """The 409 reply names the booking already there and who or what is busy, so the model can tell the user."""
     try:
         clash = body["clashing_booking"]
+        busy = ", ".join(body["busy"]) or "nobody or nothing named"
         return (
             f"clashes with {clash['title']} at {clash['time']} for {clash['duration']} minutes "
-            f"(id {clash['id']}), so nothing was booked."
+            f"(id {clash['id']}), busy: {busy}, so nothing was booked."
         )
     except (KeyError, TypeError):
         return None
@@ -160,9 +162,14 @@ def bookings_api(path: str, body: dict | None = None):
         raise BookingsError(f"bad address for the bookings service: {base} ({error})") from error
 
 
+def bookings_member() -> str:
+    """The member this app books for: BOOKINGS_MEMBER from the settings, or Alice when it is empty."""
+    return (os.environ.get("BOOKINGS_MEMBER") or "").strip() or DEFAULT_BOOKINGS_MEMBER
+
+
 def add_booking(date: str, time: str, title: str, duration: int | None = None) -> str:
     """Book through the backend, which validates the values. Without a duration it assumes 30 minutes."""
-    body = {"date": date, "time": time, "title": title}
+    body = {"date": date, "time": time, "title": title, "members": [bookings_member()]}
     if duration is not None:
         body["duration"] = duration
     saved = bookings_api("/bookings", body)

@@ -102,7 +102,7 @@ The model can call four functions, defined in `voice.py` in the `TOOLS` table. E
 |---|---|
 | `get_current_time` | Current date and time. The model uses it to turn "Friday" into a real date. |
 | `calculate` | Arithmetic only, evaluated safely. |
-| `add_booking` | Books through the bookings backend: `date`, `time`, `title`, and an optional `duration` in minutes (30 unless said). "Book the dentist at 3pm Friday for an hour." "Book the whole day" is `00:00` for 1440 minutes. |
+| `add_booking` | Books through the bookings backend: `date`, `time`, `title`, and an optional `duration` in minutes (30 unless said). "Book the dentist at 3pm Friday for an hour." "Book the whole day" is `00:00` for 1440 minutes. The booking is for the member in `BOOKINGS_MEMBER` (Alice unless set). |
 | `list_bookings` | Reads one day's bookings from the backend, with each duration: `date`. "What's on Friday?" |
 
 ### Booking needs the backend running
@@ -113,7 +113,9 @@ Bookings are stored by the server in [`../bookings-api`](../bookings-api/README.
 .venv/bin/uvicorn main:create_app --factory --host 127.0.0.1 --port 8000
 ```
 
-`BOOKINGS_API_URL` in `.env` points somewhere else if needed (default `http://127.0.0.1:8000`). If the backend is down or rejects a booking, the model is told why and says so; everything else keeps working. A booking that clashes with an existing one is refused and the model is told which booking it clashes with; the app never retries on its own.
+`BOOKINGS_API_URL` in `.env` points somewhere else if needed (default `http://127.0.0.1:8000`).
+
+`BOOKINGS_MEMBER` in `.env` is the Member every booking from this app is made for. It must be a Member the backend knows: `Alice` or `Bob` to start with. Unset or empty, it means `Alice`. If the backend is down or rejects a booking, the model is told why and says so; everything else keeps working. A booking that clashes with an existing one is refused and the model is told which booking it clashes with and who or what is busy; the app never retries on its own.
 
 `calendar.md` is the old file-based calendar, kept as an example. Nothing writes to it now.
 
