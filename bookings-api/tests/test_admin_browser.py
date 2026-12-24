@@ -189,6 +189,7 @@ def test_every_admin_control_works_in_the_browser(server, viewport):
 
             # Sign out.
             page.get_by_role("button", name="Sign out", exact=True).click()
+            expect(page.locator("#status")).to_have_text("Signed out.")
             expect(page.locator("#sign-in")).to_be_visible()
         finally:
             browser.close()

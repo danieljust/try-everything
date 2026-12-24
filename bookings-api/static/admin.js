@@ -161,6 +161,7 @@ document.getElementById("add-thing-form").addEventListener("submit", async (even
 document.getElementById("sign-out").addEventListener("click", async () => {
   await call("POST", "/logout");
   show("sign-in");
+  say("Signed out.");  // or the last message would stay on the sign-in form
 });
 
 loadAll();
