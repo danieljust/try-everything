@@ -21,6 +21,8 @@ python3 -m venv .venv
 .venv/bin/uvicorn main:create_app --factory --host 127.0.0.1 --port 8000
 ```
 
+**Upgrading from the version without durations:** delete `data/bookings.db` by hand before the first start. The old table has no `duration` column, and with the old file every request returns `500`. There is no migration, so existing bookings are lost. A new file is created on start.
+
 It listens on `127.0.0.1:8000`, so only this machine can reach it. There is no login in this version. Interactive API docs are at http://127.0.0.1:8000/docs.
 
 ## Test
@@ -54,11 +56,11 @@ Returns `201`:
 | `title` | 1 to 200 characters after trimming spaces, with some visible text. |
 | `duration` | Optional. Whole minutes, at least `15`. Defaults to `30`. |
 
-`id` is chosen by the server. Anything invalid returns `422` with a message naming the field.
+`id` is chosen by the server. Anything invalid returns `422`. Its `detail` lists each problem with a `loc` that names the field, for example `["body", "duration"]`. The midnight rule is about the booking as a whole, so its `loc` is `["body"]`.
 
 ### Durations
 
-A booking lasts `duration` minutes from its `time`. Omit `duration` for 30 minutes. A value that is not a whole number, or is under 15, returns `422`.
+A booking lasts `duration` minutes from its `time`. Omit `duration` for 30 minutes. A value that is not a whole number (such as `30.5`, `"60"` or `true`), or is under 15, returns `422`.
 
 A booking must end by midnight of its own day. Bookings never cross midnight:
 
@@ -68,36 +70,43 @@ curl -s -X POST http://127.0.0.1:8000/bookings \
   -d '{"date": "2026-12-24", "time": "13:00", "title": "Late dinner", "duration": 1440}'
 ```
 
-Returns `422` with a message saying the booking must end by midnight of its own day. A whole-day booking is `time` `00:00` with `duration` `1440`, which is accepted:
+Returns `422`:
+
+```json
+{"detail": [{"type": "value_error", "loc": ["body"], "msg": "Value error, a booking must end by midnight of its own day; shorten it or start it earlier"}]}
+```
+
+A whole-day booking is `time` `00:00` with `duration` `1440`, which is accepted:
 
 ```bash
 curl -s -X POST http://127.0.0.1:8000/bookings \
   -H "Content-Type: application/json" \
-  -d '{"date": "2026-12-24", "time": "00:00", "title": "Trip to Lisbon", "duration": 1440}'
+  -d '{"date": "2026-12-31", "time": "00:00", "title": "Trip to Lisbon", "duration": 1440}'
+```
+
+Returns `201`:
+
+```json
+{"id": 2, "date": "2026-12-31", "time": "00:00", "title": "Trip to Lisbon", "duration": 1440}
 ```
 
 ### Overlaps
 
-Two bookings on the same day may not overlap. A booking occupies its start up to, but not including, its end, so one may start exactly when another ends. A booking that overlaps an existing one returns `409` and nothing is stored. The body names the clashing booking:
+Two bookings on the same day may not overlap. A booking occupies its start up to, but not including, its end, so one may start exactly when another ends. A booking that overlaps an existing one returns `409` and nothing is stored. The body names the clashing booking. Using the lunch booking from above (`12:00`, 90 minutes):
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/bookings \
+  -H "Content-Type: application/json" \
+  -d '{"date": "2026-12-24", "time": "12:30", "title": "Coffee", "duration": 30}'
+```
+
+Returns `409`:
 
 ```json
-{
-  "detail": "This overlaps an existing booking.",
-  "clashing_booking": {"id": 1, "time": "12:00", "duration": 90, "title": "Lunch with Stefan"}
-}
+{"detail": "This overlaps an existing booking.", "clashing_booking": {"id": 1, "time": "12:00", "duration": 90, "title": "Lunch with Stefan"}}
 ```
 
 Overlaps are checked on the same day only, and the rule is global: there are no users or calendars yet.
-
-### `GET /bookings?date=YYYY-MM-DD`
-
-```bash
-curl -s "http://127.0.0.1:8000/bookings?date=2026-12-24"
-```
-
-Returns `200` and a JSON list of that day's bookings, sorted by time and then id. A day with no bookings returns `[]`. A missing or invalid `date` returns `422`.
-
-Dates and times are plain local values: no timezone. Callers turn "next Friday" into a real date before calling.
 
 ## Seed script
 
