@@ -89,6 +89,20 @@ class Booking(BaseModel):
     duration: int
 
 
+class ClashingBooking(BaseModel):
+    id: int
+    time: str
+    duration: int
+    title: str
+
+
+class Clash(BaseModel):
+    """The 409 body: the booking that is already there."""
+
+    detail: str
+    clashing_booking: ClashingBooking
+
+
 def create_app(db_path: Path | str | None = None) -> FastAPI:
     db_path = Path(db_path or os.environ.get("BOOKINGS_DB") or DEFAULT_DB)
     db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -123,7 +137,12 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
         detail = [{key: problem[key] for key in ("type", "loc", "msg")} for problem in error.errors()]
         return JSONResponse(status_code=422, content={"detail": detail})
 
-    @app.post("/bookings", status_code=201, response_model=None)
+    @app.post(
+        "/bookings",
+        status_code=201,
+        response_model=Booking,
+        responses={409: {"model": Clash, "description": "Overlaps an existing booking on the same day."}},
+    )
     def create_booking(booking: NewBooking) -> Booking | JSONResponse:
         start = minutes_of(booking.time)
         with connect() as db:
@@ -136,10 +155,9 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
                 other_start = minutes_of(other["time"])
                 if other_start < start + booking.duration and start < other_start + other["duration"]:
                     clash = {key: other[key] for key in ("id", "time", "duration", "title")}
-                    return JSONResponse(
-                        status_code=409,
-                        content={"detail": "This overlaps an existing booking.", "clashing_booking": clash},
-                    )
+                    return JSONResponse(status_code=409, content=Clash(
+                        detail="This overlaps an existing booking.", clashing_booking=clash,
+                    ).model_dump())
             cursor = db.execute(
                 "INSERT INTO bookings (date, time, title, duration) VALUES (?, ?, ?, ?)",
                 (booking.date, booking.time, booking.title, booking.duration),

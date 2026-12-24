@@ -1,5 +1,6 @@
 import importlib.util
 import shutil
+import threading
 from pathlib import Path
 
 import pytest
@@ -35,7 +36,7 @@ def test_listing_a_day_returns_its_bookings(client):
     assert response.json() == [{"id": 1, **LUNCH_RECORD}]
 
 
-def test_a_day_is_sorted_by_time_then_id(client):
+def test_a_day_is_sorted_by_time(client):
     for time, title in [("15:00", "Dentist"), ("09:00", "Standup"), ("09:30", "Coffee")]:
         client.post("/bookings", json={"date": "2026-12-24", "time": time, "title": title})
 
@@ -62,6 +63,14 @@ def test_bookings_on_other_days_are_not_listed(client):
     response = client.get("/bookings", params={"date": "2026-12-24"})
 
     assert [b["title"] for b in response.json()] == ["Lunch with Stefan"]
+
+
+def test_two_bookings_get_distinct_ids(client):
+    first = client.post("/bookings", json=LUNCH)
+    second = client.post("/bookings", json=booking("15:00", 30, "Dentist"))
+
+    assert first.status_code == second.status_code == 201
+    assert first.json()["id"] != second.json()["id"]
 
 
 def test_two_bookings_at_the_same_date_and_time_clash(client):
@@ -224,7 +233,7 @@ def test_a_duration_under_15_minutes_is_rejected(client, duration):
     assert "duration" in str(response.json()["detail"])
 
 
-@pytest.mark.parametrize("duration", [30.5, "soon", None])
+@pytest.mark.parametrize("duration", [30.5, "soon", "60", True, None])
 def test_a_duration_that_is_not_a_whole_number_is_rejected(client, duration):
     response = client.post("/bookings", json={**LUNCH, "duration": duration})
 
@@ -322,3 +331,36 @@ def test_back_to_back_bookings_are_accepted_in_both_orders(client):
 
     assert after.status_code == 201
     assert before.status_code == 201
+
+
+def test_the_openapi_schema_describes_the_create_responses(client):
+    schema = client.get("/openapi.json").json()
+    operation = schema["paths"]["/bookings"]["post"]
+
+    assert operation["responses"]["201"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/Booking"
+    }
+    assert "409" in operation["responses"]
+
+
+def test_concurrent_identical_requests_create_exactly_one_booking(tmp_path):
+    """Without an immediate transaction, a dozen parallel requests all pass the overlap check."""
+    for round_number in range(3):
+        with TestClient(create_app(db_path=tmp_path / f"race{round_number}.db")) as client:
+            barrier = threading.Barrier(12)
+            statuses = []
+            lock = threading.Lock()
+
+            def send():
+                barrier.wait()
+                status = client.post("/bookings", json=LUNCH).status_code
+                with lock:
+                    statuses.append(status)
+
+            threads = [threading.Thread(target=send) for _ in range(12)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+
+        assert sorted(statuses) == [201] + [409] * 11
