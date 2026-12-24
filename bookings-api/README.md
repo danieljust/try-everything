@@ -1,6 +1,6 @@
 # bookings-api
 
-A small REST server that stores bookings in SQLite. It does two things: create a booking, and list the bookings of one day. Each booking is for one or more Members and may use Things. A web UI or an AI client (such as the voice app in `../voice-try`) calls it over HTTP. Each Member signs in with a PIN, and every booking records who made it.
+A small REST server that stores bookings in SQLite. It creates a booking, changes it, cancels it, and lists the bookings of one day. Each booking is for one or more Members and may use Things. A web UI or an AI client (such as the voice app in `../voice-try`) calls it over HTTP. Each Member signs in with a PIN, and every booking records who made it. Members are told, in notices, when someone else books, changes, cancels or leaves a booking that includes them.
 
 Only this server touches the database. Clients go through the API. The server needs no model, no provider keys and no internet.
 
@@ -26,6 +26,8 @@ python3 -m venv .venv
 **Upgrading from the version without members and things:** delete `data/bookings.db` by hand as well. Bookings made before members existed have no members, so they cannot clash with anything.
 
 **Upgrading from the version without sign-in:** delete `data/bookings.db` by hand as well. The new tables hold PINs and sessions, and bookings now record who made them. There is no migration, so existing bookings are lost. A new file is created on start.
+
+**Upgrading from the version without changes and notices:** nothing to do. The `notices` table is created on start, and existing bookings stay as they are.
 
 It listens on `127.0.0.1:8000`, so only this machine can reach it. Interactive API docs are at http://127.0.0.1:8000/docs.
 
@@ -107,6 +109,15 @@ A Member is a person in the family, and a Thing is something shared, such as the
 
 The start lists are Members `Alice` and `Bob`, and Things `car` and `PS5`. They are kept in the database. A table is filled with its start names only while it is empty, so a name removed or renamed by hand stays so after a restart. A name that is not on the list returns `422`, and nothing is stored. A booking needs at least one Member; a Thing cannot be booked alone, so `members` is required even when `things` is given.
 
+`GET /members` and `GET /things` list the names, sorted, for a signed-in Member, so a web UI can offer them:
+
+```bash
+curl -s -b .cookies.txt "http://127.0.0.1:8000/members"
+curl -s -b .cookies.txt "http://127.0.0.1:8000/things"
+```
+
+Each returns a JSON list of names, for example `["Alice", "Bob"]` and `["car", "PS5"]`.
+
 ### Durations
 
 A booking lasts `duration` minutes from its `time`. Omit `duration` for 30 minutes. A value that is not a whole number (such as `30.5`, `"60"` or `true`), or is under 15, returns `422`.
@@ -167,6 +178,113 @@ Returns `200` and a JSON list of that day's bookings, each with its `duration`, 
 
 Dates and times are plain local values: no timezone. Callers turn "next Friday" into a real date before calling.
 
+### `PATCH /bookings/{id}`
+
+Send any of `date`, `time`, `duration`, `title`, `members` and `things`. Fields left out keep their values. The booking as it would be after the change follows the same rules as a new one: the field rules, the midnight rule, at least one Member, and the overlap rule. The booking's own current time never clashes with its new time. A clash returns the same `409` as a create, and nothing changes. A value that breaks a rule returns `422`, and nothing changes. A change that sets a field to `null` is a `422`.
+
+Only a Member of the booking, or the Member who made it, may change it. Anyone else gets `403`. An unknown `id` returns `404`, and no sign-in returns `401`. A field that is not one of the six above, such as `made_by`, returns `422`, and so does an `id` that is below `1` or above `9223372036854775807`. `made_by` never changes. The response is the booking, as the `POST` returns it.
+
+```bash
+curl -s -b .cookies.txt -X PATCH http://127.0.0.1:8000/bookings/1 \
+  -H "Content-Type: application/json" \
+  -d '{"time": "13:00", "duration": 60}'
+```
+
+Returns `200`:
+
+```json
+{"id": 1, "date": "2026-12-24", "time": "13:00", "title": "Lunch with Stefan", "duration": 60, "members": ["Alice", "Bob"], "things": ["car"], "made_by": "Alice"}
+```
+
+### `DELETE /bookings/{id}`
+
+Cancels the booking for everyone. Same permissions and errors as `PATCH`. Returns `204` with no body. Cancelling it again returns `404`. The walkthrough at the end of this section cancels a booking.
+
+### `POST /bookings/{id}/drop-out`
+
+The signed-in Member leaves the booking, and it stays for the other Members. If the last Member leaves, the booking is cancelled. Returns `204` with no body. Only a Member of the booking may drop out: anyone else gets `403`, including the Member who made it if they are not in it. Once a Member has dropped out, they can no longer change the booking, unless they made it: the maker can always change it.
+
+```bash
+curl -s -b .cookies.txt -X POST http://127.0.0.1:8000/bookings/2/drop-out
+```
+
+### Notices: `GET /notices` and `POST /notices/read`
+
+When a booking is made, changed, cancelled or left, each Member it affects gets a notice, except the Member who acted. A change affects the Members it had before it and the Members it has after it. The Member who made the booking is also told of a change, a cancellation or a drop-out, even when they are not in it. A Member who was removed is told so, and one who was added is told that too. A change that moves the booking names its old date and time. A change that changes nothing, and a request that is refused, creates no notice. A notice names who did what, the title, the date and the time.
+
+`GET /notices` lists the signed-in Member's notices, newest first, as `{id, text, created_at, read}`:
+
+```bash
+curl -s -b .cookies.txt "http://127.0.0.1:8000/notices"
+```
+
+`POST /notices/read` marks your own notices as read, given their `ids`. Ids that are not yours are ignored. It returns `204`.
+
+```bash
+curl -s -o /dev/null -w "%{http_code}\n" -b .cookies.txt -X POST http://127.0.0.1:8000/notices/read \
+  -H "Content-Type: application/json" \
+  -d '{"ids": [1, 2]}'
+```
+
+### Trying the changes in order
+
+These run after the lunch (`id` 1) and the Lisbon trip (`id` 2) above, in this order, from a fresh database. Bob signs in with a token so that the cookie jar stays Alice's. Alice changes the lunch, and Bob is told of it:
+
+```bash
+curl -s -b .cookies.txt -X PATCH http://127.0.0.1:8000/bookings/1 \
+  -H "Content-Type: application/json" -d '{"time": "13:00", "duration": 60}'
+```
+
+Returns the lunch at `13:00` for 60 minutes. Then Bob signs in and reads his notices:
+
+```bash
+BOB_TOKEN=$(curl -s -X POST http://127.0.0.1:8000/login -H "Content-Type: application/json" \
+  -d '{"member": "Bob", "pin": "1234"}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])')
+curl -s -H "Authorization: Bearer $BOB_TOKEN" "http://127.0.0.1:8000/notices"
+```
+
+```json
+[{"id": 3, "text": "Alice moved 'Lunch with Stefan' on 2026-12-24 at 13:00 from 2026-12-24 at 12:00.", "created_at": "2026-12-24T03:28:11+00:00", "read": false},
+ {"id": 2, "text": "Alice booked 'Trip to Lisbon' on 2026-12-31 at 00:00.", "created_at": "2026-12-24T03:28:11+00:00", "read": false},
+ {"id": 1, "text": "Alice booked 'Lunch with Stefan' on 2026-12-24 at 12:00.", "created_at": "2026-12-24T03:28:11+00:00", "read": false}]
+```
+
+The `created_at` values are the server's clock in UTC. Bob marks the changed lunch (`id` 3) as read, then drops out of the Lisbon trip. Each returns `204`:
+
+```bash
+curl -s -o /dev/null -w "%{http_code}\n" -X POST http://127.0.0.1:8000/notices/read \
+  -H "Authorization: Bearer $BOB_TOKEN" -H "Content-Type: application/json" -d '{"ids": [3]}'
+curl -s -o /dev/null -w "%{http_code}\n" -X POST http://127.0.0.1:8000/bookings/2/drop-out \
+  -H "Authorization: Bearer $BOB_TOKEN"
+```
+
+Bob is no longer in the Lisbon trip, so he cannot cancel it: he gets `403`. Alice made it, so she can, and she gets `204`. The day is then empty:
+
+```bash
+curl -s -o /dev/null -w "%{http_code}\n" -X DELETE http://127.0.0.1:8000/bookings/2 -H "Authorization: Bearer $BOB_TOKEN"
+curl -s -o /dev/null -w "%{http_code}\n" -b .cookies.txt -X DELETE http://127.0.0.1:8000/bookings/2
+curl -s -b .cookies.txt "http://127.0.0.1:8000/bookings?date=2026-12-31"
+```
+
+The three lines print `403`, `204` and `[]`. Alice, as maker, was told when Bob dropped out. Bob, who had left, was not told that she cancelled:
+
+```bash
+curl -s -b .cookies.txt "http://127.0.0.1:8000/notices"
+```
+
+```json
+[{"id": 4, "text": "Bob dropped out of 'Trip to Lisbon' on 2026-12-31 at 00:00.", "created_at": "2026-12-24T03:28:11+00:00", "read": false}]
+```
+
+Finally, the lists for the web UI:
+
+```bash
+curl -s -b .cookies.txt "http://127.0.0.1:8000/members"
+curl -s -b .cookies.txt "http://127.0.0.1:8000/things"
+```
+
+Return `["Alice", "Bob"]` and `["car", "PS5"]`.
+
 ## Seed script
 
 `seed.py` fills a running server with about 10 fake bookings, on days relative to today, including one whole-day booking. It uses only the Python standard library and talks to the server over HTTP. It signs in first, as `Alice` with PIN `1234` unless `--member` and `--pin` say otherwise:
@@ -192,4 +310,4 @@ Set these as environment variables before starting the server.
 
 ## Not included
 
-Edit, delete, fetch one booking, a health check, timezones, bookings that cross midnight, overlap checks across days, and calendars. There is no way yet to add, rename or remove Members and Things, or to set a PIN other than by hand. A session has no expiry other than logout.
+Fetching one booking, a health check, timezones, bookings that cross midnight, overlap checks across days, calendars, and repeating bookings. There is no way yet to add, rename or remove Members and Things, or to set a PIN other than by hand. A session has no expiry other than logout. Notices are read through the API only: no push, email or other messages.

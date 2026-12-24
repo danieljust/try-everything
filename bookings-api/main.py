@@ -1,4 +1,5 @@
-"""Bookings backend: sign in with a PIN, create a booking, list a day's bookings."""
+"""Bookings backend: sign in with a PIN; create, change, cancel and drop out of bookings; list a day's bookings;
+read notices about them."""
 
 import contextlib
 import datetime
@@ -16,10 +17,13 @@ from pathlib import Path
 from typing import Annotated, Callable, NamedTuple
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi import Path as PathParam
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from pydantic import AfterValidator, BaseModel, Field, StringConstraints, StrictInt, model_validator
+from pydantic import (
+    AfterValidator, BaseModel, ConfigDict, Field, StringConstraints, StrictInt, ValidationError, model_validator,
+)
 
 DEFAULT_DB = Path(__file__).parent / "data" / "bookings.db"
 DEFAULT_CORS_ORIGINS = "http://localhost:5173"  # a Vite dev server
@@ -144,7 +148,7 @@ class NewBooking(BaseModel):
 
 
 class Booking(BaseModel):
-    """A stored booking, as returned by both operations."""
+    """A stored booking, as the operations return it."""
 
     id: int
     date: str
@@ -172,6 +176,35 @@ class Clash(BaseModel):
     detail: str
     clashing_booking: ClashingBooking
     busy: list[str]
+
+
+MAX_ID = 2**63 - 1  # the largest id SQLite stores; anything bigger can never be a booking or notice
+BookingId = Annotated[int, PathParam(ge=1, le=MAX_ID, description="The booking's id")]
+NoticeId = Annotated[StrictInt, Field(ge=1, le=MAX_ID)]
+
+
+class BookingChanges(BaseModel):
+    """Any of these may be sent, and nothing else. The booking as it would be is then checked like a new one."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    date: Date | None = None
+    time: Time | None = None
+    title: Title | None = None
+    duration: Duration | None = None
+    members: list[Name] | None = None
+    things: list[Name] | None = None
+
+
+class Notice(BaseModel):
+    id: int
+    text: str
+    created_at: str
+    read: bool
+
+
+class MarkRead(BaseModel):
+    ids: list[NoticeId] = Field(max_length=500, description="Ids of your own notices; other ids are ignored")
 
 
 @dataclass
@@ -224,6 +257,11 @@ def create_app(db_path: Path | str | None = None, clock: Callable[[], float] = t
                 "booking_id INTEGER NOT NULL REFERENCES bookings(id), "
                 "item_id INTEGER NOT NULL, PRIMARY KEY (booking_id, item_id))"
             )
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS notices ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, member_id INTEGER NOT NULL REFERENCES members(id), "
+            "text TEXT NOT NULL, created_at TEXT NOT NULL, read INTEGER NOT NULL DEFAULT 0)"
+        )
         if db.execute(f"SELECT 1 FROM {MEMBERS} LIMIT 1").fetchone() is None:
             for name in START_MEMBERS:  # the start Members get the default PIN only when the table is first filled
                 salt = secrets.token_bytes(16)
@@ -240,7 +278,7 @@ def create_app(db_path: Path | str | None = None, clock: Callable[[], float] = t
     app.add_middleware(
         CORSMiddleware,
         allow_origins=listed,
-        allow_methods=["GET", "POST"],
+        allow_methods=["GET", "POST", "PATCH", "DELETE"],
         allow_headers=["Content-Type", "Authorization"],
         allow_credentials=True,
     )
@@ -377,7 +415,6 @@ def create_app(db_path: Path | str | None = None, clock: Callable[[], float] = t
         },
     )
     def create_booking(booking: NewBooking, maker: Member = Depends(signed_in)) -> Booking | JSONResponse:
-        start = minutes_of(booking.time)
         with connect() as db:
             db.execute("BEGIN IMMEDIATE")  # the clash check and the insert see the same bookings
             member_ids, unknown = lookup(db, MEMBERS, booking.members)
@@ -387,41 +424,17 @@ def create_app(db_path: Path | str | None = None, clock: Callable[[], float] = t
             if unknown:
                 return unknown_name("things", unknown)
 
-            existing = db.execute(
-                "SELECT b.id, b.time, b.duration, b.title, m.name AS made_by FROM bookings b "
-                "JOIN members m ON m.id = b.made_by_id WHERE b.date = ? ORDER BY b.time, b.id",
-                (booking.date,),
-            ).fetchall()
-            for other in existing:
-                other_start = minutes_of(other["time"])
-                if other_start < start + booking.duration and start < other_start + other["duration"]:
-                    other_members, other_things = attached(db, other["id"])
-                    busy = [name for item_id, name in member_ids.items() if item_id in other_members]
-                    busy += [name for item_id, name in thing_ids.items() if item_id in other_things]
-                    if busy:
-                        clash = ClashingBooking(
-                            id=other["id"], time=other["time"], duration=other["duration"], title=other["title"],
-                            members=list(other_members.values()), things=list(other_things.values()),
-                            made_by=other["made_by"],
-                        )
-                        return JSONResponse(status_code=409, content=Clash(
-                            detail="A member or thing you asked for is busy in an overlapping booking.",
-                            clashing_booking=clash, busy=busy,
-                        ).model_dump())
+            clash = clash_for(db, booking.date, booking.time, booking.duration, member_ids, thing_ids)
+            if clash is not None:
+                return clash
 
             cursor = db.execute(
                 "INSERT INTO bookings (date, time, title, duration, made_by_id) VALUES (?, ?, ?, ?, ?)",
                 (booking.date, booking.time, booking.title, booking.duration, maker.id),
             )
             booking_id = cursor.lastrowid
-            db.executemany(
-                f"INSERT INTO {BOOKING_MEMBERS} (booking_id, item_id) VALUES (?, ?)",
-                [(booking_id, item_id) for item_id in member_ids],
-            )
-            db.executemany(
-                f"INSERT INTO {BOOKING_THINGS} (booking_id, item_id) VALUES (?, ?)",
-                [(booking_id, item_id) for item_id in thing_ids],
-            )
+            attach_items(db, booking_id, member_ids, thing_ids)
+            notify_all(db, maker, member_ids, f"booked {describe(booking.title, booking.date, booking.time)}.")
         return Booking(
             id=booking_id, date=booking.date, time=booking.time, title=booking.title, duration=booking.duration,
             members=list(member_ids.values()), things=list(thing_ids.values()), made_by=maker.name,
@@ -430,6 +443,7 @@ def create_app(db_path: Path | str | None = None, clock: Callable[[], float] = t
     @app.get("/bookings", responses={401: {"description": "Not signed in."}})
     def list_bookings(date: Annotated[Date, Query()], _: Member = Depends(signed_in)) -> list[Booking]:
         with connect() as db:
+            db.execute("BEGIN")  # one snapshot: the rows and their members and things are read together
             rows = db.execute(
                 "SELECT b.id, b.date, b.time, b.title, b.duration, m.name AS made_by FROM bookings b "
                 "JOIN members m ON m.id = b.made_by_id WHERE b.date = ? ORDER BY b.time, b.id",
@@ -443,6 +457,146 @@ def create_app(db_path: Path | str | None = None, clock: Callable[[], float] = t
                     members=list(members.values()), things=list(things.values()),
                 ))
         return bookings
+
+    @app.patch(
+        "/bookings/{booking_id}",
+        response_model=Booking,
+        responses={
+            401: {"description": "Not signed in."},
+            403: {"description": "Not a member of the booking and not the one who made it."},
+            404: {"description": "No such booking."},
+            409: {"model": Clash, "description": "A shared member or thing is busy in an overlapping booking."},
+            422: {"description": "The booking as it would be is not valid, so nothing changed."},
+        },
+    )
+    def change_booking(
+        booking_id: BookingId, changes: BookingChanges, actor: Member = Depends(signed_in)
+    ) -> Booking | JSONResponse:
+        with connect() as db:
+            db.execute("BEGIN IMMEDIATE")  # the access check, the clash check and the write see the same data
+            current, members, things = booking_for(db, booking_id, actor)
+            merged = {
+                "date": current["date"], "time": current["time"], "title": current["title"],
+                "duration": current["duration"], "members": list(members.values()), "things": list(things.values()),
+            }
+            merged.update({field: getattr(changes, field) for field in changes.model_fields_set})
+            try:
+                wanted = NewBooking.model_validate(merged)
+            except ValidationError as error:
+                return invalid_body(error)
+            member_ids, unknown = lookup(db, MEMBERS, wanted.members)
+            if unknown:
+                return unknown_name("members", unknown)
+            thing_ids, unknown = lookup(db, THINGS, wanted.things)
+            if unknown:
+                return unknown_name("things", unknown)
+            clash = clash_for(db, wanted.date, wanted.time, wanted.duration, member_ids, thing_ids, ignore=booking_id)
+            if clash is not None:
+                return clash
+
+            before = (current["date"], current["time"], current["title"], current["duration"],
+                      sorted(members), sorted(things))
+            after = (wanted.date, wanted.time, wanted.title, wanted.duration,
+                     sorted(member_ids), sorted(thing_ids))
+            if before != after:
+                db.execute(
+                    "UPDATE bookings SET date = ?, time = ?, title = ?, duration = ? WHERE id = ?",
+                    (wanted.date, wanted.time, wanted.title, wanted.duration, booking_id),
+                )
+                db.execute(f"DELETE FROM {BOOKING_MEMBERS} WHERE booking_id = ?", (booking_id,))
+                db.execute(f"DELETE FROM {BOOKING_THINGS} WHERE booking_id = ?", (booking_id,))
+                attach_items(db, booking_id, member_ids, thing_ids)
+                notify(db, actor, change_texts(current, members, wanted, member_ids))
+            return booking_view(db, booking_id)
+
+    @app.delete(
+        "/bookings/{booking_id}",
+        status_code=204,
+        responses={
+            401: {"description": "Not signed in."},
+            403: {"description": "Not a member of the booking and not the one who made it."},
+            404: {"description": "No such booking."},
+        },
+    )
+    def cancel_booking(booking_id: BookingId, actor: Member = Depends(signed_in)) -> Response:
+        with connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            current, members, _ = booking_for(db, booking_id, actor)
+            notify_all(
+                db, actor, involved(members, current),
+                f"cancelled {describe(current['title'], current['date'], current['time'])}.",
+            )
+            remove_booking(db, booking_id)
+        return Response(status_code=204)
+
+    @app.post(
+        "/bookings/{booking_id}/drop-out",
+        status_code=204,
+        responses={
+            401: {"description": "Not signed in."},
+            403: {"description": "Not a member of this booking."},
+            404: {"description": "No such booking."},
+        },
+    )
+    def drop_out(booking_id: BookingId, actor: Member = Depends(signed_in)) -> Response:
+        """The Member leaves. The booking stays for the others; if nobody is left it is cancelled.
+
+        The Member who made it is told too, even when they are not in it.
+        """
+        with connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            current, members, _ = booking_for(db, booking_id, actor)
+            if actor.id not in members:
+                raise HTTPException(status_code=403, detail="Only a member of this booking can drop out of it.")
+            notify_all(
+                db, actor, involved(members, current),
+                f"dropped out of {describe(current['title'], current['date'], current['time'])}.",
+            )
+            if len(members) == 1:
+                remove_booking(db, booking_id)
+            else:
+                db.execute(
+                    f"DELETE FROM {BOOKING_MEMBERS} WHERE booking_id = ? AND item_id = ?", (booking_id, actor.id)
+                )
+        return Response(status_code=204)
+
+    @app.get("/notices", response_model=list[Notice], responses={401: {"description": "Not signed in."}})
+    def list_notices(member: Member = Depends(signed_in)) -> list[Notice]:
+        """Your notices, newest first."""
+        with connect() as db:
+            rows = db.execute(
+                "SELECT id, text, created_at, read FROM notices WHERE member_id = ? ORDER BY id DESC",
+                (member.id,),
+            ).fetchall()
+        return [
+            Notice(id=row["id"], text=row["text"], created_at=row["created_at"], read=bool(row["read"]))
+            for row in rows
+        ]
+
+    @app.post("/notices/read", status_code=204, responses={401: {"description": "Not signed in."}})
+    def mark_notices_read(body: MarkRead, member: Member = Depends(signed_in)) -> Response:
+        """Marks your own notices as read. Ids that are not yours are ignored."""
+        if body.ids:
+            marks = ", ".join("?" for _ in body.ids)
+            with connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute(
+                    f"UPDATE notices SET read = 1 WHERE member_id = ? AND id IN ({marks})",
+                    (member.id, *body.ids),
+                )
+        return Response(status_code=204)
+
+    @app.get("/members", responses={401: {"description": "Not signed in."}})
+    def list_members(_: Member = Depends(signed_in)) -> list[str]:
+        with connect() as db:
+            rows = db.execute(f"SELECT name FROM {MEMBERS} ORDER BY name COLLATE NOCASE").fetchall()
+        return [row["name"] for row in rows]
+
+    @app.get("/things", responses={401: {"description": "Not signed in."}})
+    def list_things(_: Member = Depends(signed_in)) -> list[str]:
+        with connect() as db:
+            rows = db.execute(f"SELECT name FROM {THINGS} ORDER BY name COLLATE NOCASE").fetchall()
+        return [row["name"] for row in rows]
 
     return app
 
@@ -484,3 +638,136 @@ def unknown_name(field: str, name: str) -> JSONResponse:
     """422 for a member or thing that is not on the list. The name has passed the visible-text rule."""
     problem = {"type": "value_error", "loc": ["body", field], "msg": f"unknown {field[:-1]}: {name}"}
     return JSONResponse(status_code=422, content={"detail": [problem]})
+
+
+def invalid_body(error: ValidationError) -> JSONResponse:
+    """422 for a change whose resulting booking breaks the rules a new booking must follow."""
+    detail = [{"type": problem["type"], "loc": ["body", *problem["loc"]], "msg": problem["msg"]} for problem in error.errors()]
+    return JSONResponse(status_code=422, content={"detail": detail})
+
+
+def clash_for(db, date: str, time: str, duration: int, member_ids: dict, thing_ids: dict, ignore: int | None = None):
+    """The 409 for the first booking that shares a Member or Thing and overlaps this one, or None.
+
+    ``ignore`` is the id of the booking being changed, so it never clashes with itself.
+    """
+    start = minutes_of(time)
+    existing = db.execute(
+        "SELECT b.id, b.time, b.duration, b.title, m.name AS made_by FROM bookings b "
+        "JOIN members m ON m.id = b.made_by_id WHERE b.date = ? ORDER BY b.time, b.id",
+        (date,),
+    ).fetchall()
+    for other in existing:
+        if other["id"] == ignore:
+            continue
+        other_start = minutes_of(other["time"])
+        if other_start < start + duration and start < other_start + other["duration"]:
+            other_members, other_things = attached(db, other["id"])
+            busy = [name for item_id, name in member_ids.items() if item_id in other_members]
+            busy += [name for item_id, name in thing_ids.items() if item_id in other_things]
+            if busy:
+                clash = ClashingBooking(
+                    id=other["id"], time=other["time"], duration=other["duration"], title=other["title"],
+                    members=list(other_members.values()), things=list(other_things.values()),
+                    made_by=other["made_by"],
+                )
+                return JSONResponse(status_code=409, content=Clash(
+                    detail="A member or thing you asked for is busy in an overlapping booking.",
+                    clashing_booking=clash, busy=busy,
+                ).model_dump())
+    return None
+
+
+def attach_items(db, booking_id: int, member_ids: dict, thing_ids: dict) -> None:
+    db.executemany(
+        f"INSERT INTO {BOOKING_MEMBERS} (booking_id, item_id) VALUES (?, ?)",
+        [(booking_id, item_id) for item_id in member_ids],
+    )
+    db.executemany(
+        f"INSERT INTO {BOOKING_THINGS} (booking_id, item_id) VALUES (?, ?)",
+        [(booking_id, item_id) for item_id in thing_ids],
+    )
+
+
+def remove_booking(db, booking_id: int) -> None:
+    db.execute(f"DELETE FROM {BOOKING_MEMBERS} WHERE booking_id = ?", (booking_id,))
+    db.execute(f"DELETE FROM {BOOKING_THINGS} WHERE booking_id = ?", (booking_id,))
+    db.execute("DELETE FROM bookings WHERE id = ?", (booking_id,))
+
+
+def booking_row(db, booking_id: int):
+    return db.execute(
+        "SELECT b.id, b.date, b.time, b.title, b.duration, b.made_by_id, m.name AS made_by FROM bookings b "
+        "JOIN members m ON m.id = b.made_by_id WHERE b.id = ?",
+        (booking_id,),
+    ).fetchone()
+
+
+def booking_for(db, booking_id: int, actor: Member):
+    """The booking's row, members and things, if the actor may act on it: a Member of it, or the one who made it.
+
+    Raises 404 for an unknown booking and 403 for anyone else.
+    """
+    row = booking_row(db, booking_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="No such booking.")
+    members, things = attached(db, booking_id)
+    if actor.id not in members and actor.id != row["made_by_id"]:
+        raise HTTPException(status_code=403, detail="Only a member of this booking or the one who made it can do that.")
+    return row, members, things
+
+
+def booking_view(db, booking_id: int) -> Booking:
+    row = booking_row(db, booking_id)
+    members, things = attached(db, booking_id)
+    return Booking(
+        id=row["id"], date=row["date"], time=row["time"], title=row["title"], duration=row["duration"],
+        members=list(members.values()), things=list(things.values()), made_by=row["made_by"],
+    )
+
+
+def describe(title: str, date: str, time: str) -> str:
+    return f"'{title}' on {date} at {time}"
+
+
+def involved(members: dict, current) -> set[int]:
+    """The Members a notice about this booking goes to: its Members and the one who made it."""
+    return set(members) | {current["made_by_id"]}
+
+
+def change_texts(current, old_members: dict, wanted: NewBooking, new_member_ids: dict) -> dict[int, str]:
+    """What each affected Member is told about a change, by member id (the actor's name is added on send).
+
+    A removed Member is told they were removed; an added one, that they were added; the moved date and time
+    name the old ones; everyone else gets the change itself.
+    """
+    before, after = set(old_members), set(new_member_ids)
+    moved = (current["date"], current["time"]) != (wanted.date, wanted.time)
+    if moved:
+        general = (f"moved {describe(wanted.title, wanted.date, wanted.time)} "
+                   f"from {current['date']} at {current['time']}.")
+    else:
+        general = f"changed {describe(wanted.title, wanted.date, wanted.time)}."
+    texts = {}
+    for member_id in before | after | {current["made_by_id"]}:
+        if member_id in before and member_id not in after:
+            texts[member_id] = f"removed you from {describe(current['title'], current['date'], current['time'])}."
+        elif member_id in after and member_id not in before:
+            texts[member_id] = f"added you to {describe(wanted.title, wanted.date, wanted.time)}."
+        else:
+            texts[member_id] = general
+    return texts
+
+
+def notify(db, actor: Member, texts: dict[int, str]) -> None:
+    """A notice to each Member in ``texts`` except the one who acted. The text follows the actor's name."""
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+    db.executemany(
+        "INSERT INTO notices (member_id, text, created_at, read) VALUES (?, ?, ?, 0)",
+        [(member_id, f"{actor.name} {text}", now) for member_id, text in sorted(texts.items()) if member_id != actor.id],
+    )
+
+
+def notify_all(db, actor: Member, member_ids, text: str) -> None:
+    """The same notice to each of these Members, except the one who acted."""
+    notify(db, actor, {member_id: text for member_id in member_ids})
