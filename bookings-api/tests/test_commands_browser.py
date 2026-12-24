@@ -32,7 +32,8 @@ DESKTOP = {"width": 1280, "height": 800}
 PHONE = {"width": 390, "height": 844}
 PLACEHOLDER = re.compile(r"<[A-Z_]+[0-9a-f]{6}_\d+>")
 # Refusals the test asks for on purpose: the browser logs each as a console error, and only these are allowed.
-EXPECTED_REFUSALS = re.compile(r"status of (404|409|503) ")
+# 401 is the page asking, before sign-in, whether anyone is signed in; the other codes are the refusals asked for.
+EXPECTED_REFUSALS = re.compile(r"status of (401|404|409|503) ")
 FUTURE = "2027-03-01"
 
 
@@ -178,6 +179,7 @@ def test_every_command_control_works_in_the_browser(server, router, viewport):
             expect(reply).to_have_text("Cancelled. Nothing was changed.")
 
             # Confirm makes it, once.
+            page.get_by_label("Command").fill("lunch with Bob at noon")
             send.click()
             expect(confirm).to_be_visible()
             confirm.click()

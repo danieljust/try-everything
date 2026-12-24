@@ -821,6 +821,8 @@ def create_app(
             day = day_of(arguments.get("date"))
             return CommandAnswer(answer=commands.list_text(day, list_bookings(day, member)))
         if name == "create_booking":
+            if not arguments.get("members"):  # nobody named: the Member typing books it for themselves
+                arguments = {**arguments, "members": [member.name]}
             try:
                 booking = NewBooking.model_validate(arguments)
             except ValidationError as error:
@@ -871,10 +873,10 @@ def create_app(
             member_names = [row["name"] for row in db.execute(f"SELECT name FROM {MEMBERS}").fetchall()]
             thing_names = [row["name"] for row in db.execute(f"SELECT name FROM {THINGS}").fetchall()]
         try:
-            masked = commands.mask(body.text, member_names, thing_names)
+            masked = commands.mask(body.text, member_names, thing_names, me=member.name)
         except commands.MaskingFailed:
             return unavailable("The command could not be prepared for the agent")
-        request = commands.request_body(command_model, masked.text, datetime.date.today())
+        request = commands.request_body(command_model, masked.text, datetime.date.today(), masked.me)
         try:
             reply = call_router(request)
         except commands.RouterUnavailable:

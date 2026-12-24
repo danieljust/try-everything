@@ -337,6 +337,7 @@ A Member types a command in plain English, in the week view's **Ask the agent** 
 
 - **Look-ups** (what is on a day) are answered at once.
 - **Create, move and cancel** come back as a proposal: the understood change, with an id. **Confirm** makes it and **Cancel** discards it. A proposal belongs to the Member who asked for it, works once, and expires after 5 minutes. Confirming runs the same code as the booking routes, so permissions and clashes are checked again, and a refusal names who or what is busy.
+- A create that names no Member books for the Member typing, who is also included when the command says 'with' someone. The model sees only a placeholder for that Member, never their name.
 - If several Bookings match, the agent asks which one, with their times.
 - The model is shown only the masked command, and it answers with one tool call (create, move, cancel, list, or cannot help). The backend finds the Booking, checks it, and writes every reply. Booking data, listings and results are never sent to the model.
 - The routes are `POST /commands` with `{"text": ...}`, which answers with either `answer` or `proposal` (`id` and `understood`), then `POST /commands/{id}/confirm` and `POST /commands/{id}/cancel`. All need a signed-in Member.

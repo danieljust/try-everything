@@ -105,22 +105,29 @@ class Unclear(Exception):
         self.message = message
 
 
-def system_prompt(today: datetime.date) -> str:
+def system_prompt(today: datetime.date, me: str = "") -> str:
+    who = (
+        f"The person typing is {me}. Put them in members when the command says 'with' someone or names no "
+        "Member; leave them out only when the command names other Members and nobody else. "
+        if me else ""
+    )
     return (
         "You turn one family member's typed command about Bookings into exactly one tool call. "
         "Never answer in words. "
         f"Today is {today.strftime('%A')} {today.isoformat()}; work out dates such as 'Friday' from it. "
         "Names that appear as placeholders like <MEMBER...> stand for people: copy the placeholder exactly "
-        "and never invent a name. Titles and Thing names (such as the car or the PS5) are given as written. "
+        "and never invent a name. "
+        f"{who}"
+        "Titles and Thing names (such as the car or the PS5) are given as written. "
         "Use cannot_help when the command is not about Bookings."
     )
 
 
-def request_body(model: str, masked_text: str, today: datetime.date) -> dict:
+def request_body(model: str, masked_text: str, today: datetime.date, me: str = "") -> dict:
     return {
         "model": model,
         "messages": [
-            {"role": "system", "content": system_prompt(today)},
+            {"role": "system", "content": system_prompt(today, me)},
             {"role": "user", "content": masked_text},
         ],
         "tools": TOOLS,
@@ -156,6 +163,7 @@ def router_settings() -> tuple[str, str, str]:
 class Masked:
     text: str
     mapping: dict = field(default_factory=dict)  # placeholder -> the real text it stands for
+    me: str = ""  # the placeholder for the person typing, or "" when none was given
 
 
 _engines = {}
@@ -188,17 +196,21 @@ def member_words(member_names: list[str]) -> list[str]:
     return sorted((word for word in words if word), key=lambda word: (-len(word), word))
 
 
-def mask(text: str, member_names: list[str], thing_names: list[str]) -> Masked:
-    """The command with personal data replaced, or MaskingFailed. Nothing is returned that might still name a Member."""
+def mask(text: str, member_names: list[str], thing_names: list[str], me: str | None = None) -> Masked:
+    """The command with personal data replaced, or MaskingFailed. Nothing is returned that might still name a Member.
+
+    ``me`` is the name of the Member typing: it gets a placeholder of its own, so the model can name them without
+    being shown their name.
+    """
     try:
-        return _mask(text, member_names, thing_names)
+        return _mask(text, member_names, thing_names, me)
     except MaskingFailed:
         raise
     except Exception:  # whatever went wrong, the command is not sent, and no detail of it is kept
         raise MaskingFailed() from None
 
 
-def _mask(text: str, member_names: list[str], thing_names: list[str]) -> Masked:
+def _mask(text: str, member_names: list[str], thing_names: list[str], me: str | None) -> Masked:
     nonce = secrets.token_hex(3)
     mapping: dict[str, str] = {}
 
@@ -211,6 +223,8 @@ def _mask(text: str, member_names: list[str], thing_names: list[str]) -> Masked:
         key = f"{prefix}{number}>"
         mapping[key] = original
         return key
+
+    me_token = placeholder("ME", me) if me else ""
 
     # Member names first, deterministically, in any case and with possessives, so Presidio never sees them.
     masked = text
@@ -236,7 +250,7 @@ def _mask(text: str, member_names: list[str], thing_names: list[str]) -> Masked:
     for word in member_words(member_names):
         if name_pattern(word).search(masked):
             raise MaskingFailed()
-    return Masked(text=masked, mapping=mapping)
+    return Masked(text=masked, mapping=mapping, me=me_token)
 
 
 def restore(value, mapping: dict):

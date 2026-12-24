@@ -202,6 +202,38 @@ def test_the_proposal_shows_names_as_they_are_stored(app_client, stand_in):
     assert "bob," not in proposal["understood"]
 
 
+def test_a_create_naming_no_member_books_for_the_signed_in_member(app_client, stand_in):
+    token = sign_in(app_client)
+    stand_in.answer = tool("create_booking", {"date": FUTURE, "time": "12:00", "title": "Slow lunch", "members": []})
+
+    proposal = ask(app_client, "slow lunch at noon", token).json()["proposal"]
+    assert "for Alice," in proposal["understood"]
+
+    app_client.post(f"/commands/{proposal['id']}/confirm", headers=bearer(token))
+    assert bookings_on(app_client, token)[0]["members"] == ["Alice"]
+
+
+def test_the_model_is_shown_who_is_asking_as_a_placeholder_not_a_name(app_client, stand_in):
+    token = sign_in(app_client)
+    stand_in.answer = lambda text: tool_reply("create_booking", {
+        "date": FUTURE, "time": "12:00", "title": "Lunch", "members": [me_token(stand_in)],
+    })
+
+    reply = ask(app_client, "lunch with bob at noon", token)
+
+    system = stand_in.bodies[0]["messages"][0]["content"]
+    assert "Alice" not in system and "alice" not in system.lower()
+    assert reply.json()["proposal"] is not None
+    assert "for Alice" in reply.json()["proposal"]["understood"]
+
+
+def me_token(stand_in):
+    """The placeholder the system prompt gives for the person typing, as the last request showed it."""
+    match = re.search(r"<ME[0-9a-f]{6}_\d+>", stand_in.bodies[-1]["messages"][0]["content"])
+    assert match, "the system prompt names no placeholder for the person typing"
+    return match.group(0)
+
+
 def test_confirming_books_it_with_real_names_restored(app_client, stand_in):
     token = sign_in(app_client)
     stand_in.answer = tool_with_placeholders("create_booking", lambda found: {
