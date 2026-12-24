@@ -7,9 +7,13 @@
 # NAME (the .local name). Phones trust the CA once (see the README). FOLDER defaults to tls/ beside this script,
 # which is git-ignored.
 #
-# ca.key and server.key stay on this laptop with mode 0600 and are never served. Only ca.crt is offered to phones,
-# at /ca.crt. Running it again keeps the CA, so phones keep trusting it, and makes a new server certificate, which
-# is what a new LAN IP needs. The server certificate is valid for 397 days, the most iOS accepts.
+# The CA can sign only servers (pathlen 0), and only for localhost, *.local names and private IP addresses (a name
+# constraint). ca.key and server.key stay on this laptop with mode 0600 and are never served. Only ca.crt is offered
+# to phones, at /ca.crt. Running it again keeps the CA, so phones keep trusting it, and makes a new server certificate,
+# which is what a new LAN IP needs. The server certificate is valid for 397 days, the most iOS accepts.
+#
+# The script never changes the mode of a folder that already exists. It refuses to replace a CA: a ca.key with no
+# ca.crt, or a ca.crt made before the name constraints, must be moved away by hand first.
 set -euo pipefail
 
 OPENSSL="${OPENSSL:-/usr/bin/openssl}"
@@ -39,24 +43,57 @@ if ! [[ "$NAME" =~ ^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*$ ]] || [[ "$NAME" =~ ^[0-9.]
   echo "NAME must be a host name such as bookings-laptop.local, not: $NAME" >&2
   exit 2
 fi
+case "$IP" in
+  10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*) ;;
+  *) echo "LAN_IP must be a private address (10.x, 172.16-31.x or 192.168.x), not: $IP" >&2; exit 2 ;;
+esac
 if [ ! -x "$OPENSSL" ]; then
   echo "openssl not found at $OPENSSL (set OPENSSL to the path of the system openssl)" >&2
   exit 1
 fi
 
 umask 077
-mkdir -p "$FOLDER"
-chmod 700 "$FOLDER"
+mkdir -p "$FOLDER"  # a folder that already exists keeps its mode; a new one is private by the umask
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/bookings-cert.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 
+if [ -f "$FOLDER/ca.key" ] && [ ! -f "$FOLDER/ca.crt" ]; then
+  echo "$FOLDER has ca.key but no ca.crt, so it will not replace the CA key. Move ca.key away, then run again." >&2
+  exit 1
+fi
+if [ -f "$FOLDER/ca.crt" ] && [ ! -f "$FOLDER/ca.key" ]; then
+  echo "$FOLDER has ca.crt but no ca.key, so it cannot sign. Move ca.crt away, then run again." >&2
+  exit 1
+fi
+if [ -f "$FOLDER/ca.crt" ] && ! "$OPENSSL" x509 -in "$FOLDER/ca.crt" -noout -text | grep -q "Name Constraints"; then
+  echo "$FOLDER/ca.crt was made before the name limits were added. Phones would trust it for any name, so it is not reused." >&2
+  echo "Move the folder away, run again, and install the new ca.crt on each phone." >&2
+  exit 1
+fi
 if [ ! -f "$FOLDER/ca.key" ] || [ ! -f "$FOLDER/ca.crt" ]; then
   "$OPENSSL" genrsa -out "$FOLDER/ca.key" 2048 2>/dev/null
   chmod 600 "$FOLDER/ca.key"
-  "$OPENSSL" req -x509 -new -key "$FOLDER/ca.key" -sha256 -days "$DAYS_CA" \
-    -subj "/CN=Family Bookings local CA" \
-    -addext "basicConstraints=critical,CA:TRUE" \
-    -addext "keyUsage=critical,keyCertSign,cRLSign" \
+  # The CA's extensions come from a config file: LibreSSL's -addext cannot write name constraints.
+  cat > "$WORK/ca.cnf" <<EOF_CA
+[req]
+distinguished_name = dn
+x509_extensions = v3_ca
+prompt = no
+[dn]
+CN = Family Bookings local CA
+[v3_ca]
+basicConstraints = critical,CA:TRUE,pathlen:0
+keyUsage = critical,keyCertSign,cRLSign
+nameConstraints = critical,@limits
+[limits]
+permitted;DNS.1 = .local
+permitted;DNS.2 = localhost
+permitted;IP.1 = 127.0.0.0/255.0.0.0
+permitted;IP.2 = 10.0.0.0/255.0.0.0
+permitted;IP.3 = 172.16.0.0/255.240.0.0
+permitted;IP.4 = 192.168.0.0/255.255.0.0
+EOF_CA
+  "$OPENSSL" req -x509 -new -config "$WORK/ca.cnf" -key "$FOLDER/ca.key" -sha256 -days "$DAYS_CA" \
     -out "$FOLDER/ca.crt"
 fi
 

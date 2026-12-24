@@ -103,3 +103,63 @@ def test_it_writes_only_four_files_into_the_folder_given(tmp_path):
     reply = run_script(LAN_IP, NAME, str(folder))
     assert reply.returncode == 0, reply.stderr
     assert sorted(path.name for path in folder.iterdir()) == ["ca.crt", "ca.key", "server.crt", "server.key"]
+
+
+def test_the_ca_can_sign_only_servers_and_only_for_local_names_and_addresses(made):
+    authority = load(made / "ca.crt")
+    basic = authority.extensions.get_extension_for_class(x509.BasicConstraints).value
+    assert basic.path_length == 0  # it signs servers, never another authority
+    constraints = authority.extensions.get_extension_for_class(x509.NameConstraints)
+    assert constraints.critical
+    permitted = constraints.value.permitted_subtrees
+    dns = {entry.value for entry in permitted if isinstance(entry, x509.DNSName)}
+    networks = [entry.value for entry in permitted if isinstance(entry, x509.IPAddress)]
+    assert {".local", "localhost"} <= dns
+    assert ipaddress.ip_network("192.168.0.0/16") in networks
+    assert ipaddress.ip_network("10.0.0.0/8") in networks
+    assert ipaddress.ip_network("172.16.0.0/12") in networks
+    assert ipaddress.ip_network("127.0.0.0/8") in networks
+    names = load(made / "server.crt").extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    assert any(ipaddress.ip_address(LAN_IP) in network for network in networks)
+    assert NAME.endswith(".local")
+
+
+def test_a_public_address_is_refused_because_the_ca_may_not_sign_for_it(tmp_path):
+    reply = run_script("8.8.8.8", NAME, str(tmp_path / "tls"))
+    assert reply.returncode == 2
+    assert "private" in reply.stderr.lower()
+    assert not (tmp_path / "tls" / "server.crt").exists()
+
+
+def test_the_script_does_not_change_the_mode_of_an_existing_folder(tmp_path):
+    folder = tmp_path / "shared"
+    folder.mkdir()
+    os.chmod(folder, 0o755)
+    reply = run_script(LAN_IP, NAME, str(folder))
+    assert reply.returncode == 0, reply.stderr
+    assert stat.S_IMODE(os.stat(folder).st_mode) == 0o755
+
+
+def test_a_ca_key_without_its_certificate_is_refused_and_nothing_is_replaced(tmp_path):
+    folder = tmp_path / "half"
+    folder.mkdir()
+    (folder / "ca.key").write_text("-----BEGIN PRIVATE KEY-----\nKEEP-ME\n-----END PRIVATE KEY-----\n")
+    reply = run_script(LAN_IP, NAME, str(folder))
+    assert reply.returncode != 0
+    assert "ca.key" in reply.stderr
+    assert (folder / "ca.key").read_text().count("KEEP-ME") == 1
+    assert not (folder / "ca.crt").exists()
+    assert not (folder / "server.key").exists()
+
+
+def test_a_ca_made_before_the_name_limits_is_refused_so_phones_are_not_left_trusting_it(tmp_path):
+    folder = tmp_path / "old"
+    reply = run_script(LAN_IP, NAME, str(folder))
+    assert reply.returncode == 0, reply.stderr
+    # An authority made without the limits, as the first version of the script made it.
+    subprocess.run(["/usr/bin/openssl", "req", "-x509", "-new", "-key", str(folder / "ca.key"), "-sha256",
+                    "-days", "10", "-subj", "/CN=Old", "-out", str(folder / "ca.crt")], check=True,
+                   capture_output=True)
+    reply = run_script(LAN_IP, NAME, str(folder))
+    assert reply.returncode != 0
+    assert "name" in reply.stderr.lower()

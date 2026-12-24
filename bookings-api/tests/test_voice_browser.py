@@ -46,6 +46,7 @@ STUBS = """
   window.__spoken = [];
   window.__streams = [];
   window.__micAsks = 0;
+  window.__primes = 0;
   const voices = config.voices.map((voice) => ({ ...voice, default: false, voiceURI: voice.name }));
   class StubUtterance {
     constructor(text) { this.text = text; this.voice = null; this.lang = ""; }
@@ -54,6 +55,8 @@ STUBS = """
     speaking: false, pending: false, paused: false, onvoiceschanged: null,
     getVoices() { return voices; },
     speak(utterance) {
+      // An empty utterance is the page priming speech inside a tap (iOS); it is not a reply, so it is only counted.
+      if (utterance.text === "") { window.__primes += 1; return; }
       window.__spoken.push({ text: utterance.text, voice: utterance.voice ? utterance.voice.name : null });
     },
     cancel() {}, pause() {}, resume() {},
@@ -62,6 +65,12 @@ STUBS = """
   Object.defineProperty(window, "speechSynthesis", { configurable: true, value: synthesis });
   Object.defineProperty(window, "SpeechSynthesisUtterance", { configurable: true, value: StubUtterance });
   if (config.noRecorder) Object.defineProperty(window, "MediaRecorder", { configurable: true, value: undefined });
+  if (config.recorderStartError) {
+    const Real = window.MediaRecorder;
+    window.MediaRecorder = class extends Real {
+      start() { throw new DOMException("the recorder will not start for the test", "InvalidStateError"); }
+    };
+  }
   Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: {
     getUserMedia(constraints) {
       window.__micAsks += 1;
@@ -183,8 +192,9 @@ def open_page(server, router):
     running = []  # one Playwright per test, however many browsers it opens
 
     def open_(viewport=DESKTOP, voices=(LOCAL_VOICE,), mic_error=None, no_recorder=False, base=None,
-              browser_args=(), sign_in=True):
-        config = {"voices": list(voices), "micError": mic_error, "noRecorder": no_recorder}
+              browser_args=(), sign_in=True, recorder_start_error=False, clock=False):
+        config = {"voices": list(voices), "micError": mic_error, "noRecorder": no_recorder,
+                  "recorderStartError": recorder_start_error}
         if not running:
             running.append(playwright_sync.sync_playwright().start())
         browser = running[0].chromium.launch(channel="chrome", headless=True, args=list(browser_args))
@@ -194,6 +204,8 @@ def open_page(server, router):
         page = context.new_page()
         page.on("console", lambda message: errors.append(message.text) if message.type == "error" else None)
         page.on("pageerror", lambda error: errors.append(str(error)))
+        if clock:
+            page.clock.install()  # the page's timers run only when the test advances them
         page.goto(base or f"{server['base']}/")
         if sign_in:
             page.get_by_label("Member name").fill("Alice")
@@ -243,10 +255,15 @@ def test_talk_books_by_voice_speaks_the_reply_and_releases_the_microphone(
     expect(talk).to_have_text("Stop talking")
     page.wait_for_timeout(1200)
     talk.click()
+    # The transcript waits in the box: nothing is sent until the Member taps Send.
+    expect(page.get_by_label("Command")).to_have_value("lunch with Bob at noon", timeout=15000)
+    assert page.locator("#command-understood").text_content() == ""
+    assert router.seen == []
+    assert received_count(stand_in_files) == 1  # the laptop received one recording
+    page.get_by_role("button", name="Send", exact=True).click()
     expect(page.locator("#command-understood")).to_contain_text("Book 'Lunch'", timeout=15000)
     expect(page.locator("#command-understood")).to_contain_text("Nothing changes until you confirm.")
     expect(page.get_by_label("Command")).to_have_value("")  # the box is emptied once the command is sent
-    assert received_count(stand_in_files) == 1  # the laptop received one recording
     assert microphone_released(page), "the microphone is still open after the recording stopped"
     assert "Bob" not in json.dumps(router.seen)  # the model was only shown a placeholder
     assert "Nothing changes until you confirm." in spoken(page)[-1]["text"]  # a spoken command speaks its proposal
@@ -272,6 +289,8 @@ def test_talk_books_by_voice_speaks_the_reply_and_releases_the_microphone(
     talk.click()
     page.wait_for_timeout(1200)
     talk.click()
+    expect(page.get_by_label("Command")).to_have_value("lunch with Bob at noon", timeout=15000)
+    page.get_by_role("button", name="Send", exact=True).click()
     expect(page.locator("#command-understood")).to_contain_text("Book 'Lunch'", timeout=15000)
     assert len(spoken(page)) == count
     page.locator("#command-cancel").click()
@@ -280,6 +299,28 @@ def test_talk_books_by_voice_speaks_the_reply_and_releases_the_microphone(
     expect(mute).to_have_attribute("aria-pressed", "false")
 
     assert no_sideways_scroll(page), "the voice controls are wider than the screen"
+
+
+def test_the_transcript_is_sent_only_when_send_is_tapped_and_its_reply_is_spoken(open_page, router):
+    page = open_page()
+    talk = page.locator("#talk")
+    talk.click()
+    page.wait_for_timeout(1000)
+    talk.click()
+    expect = playwright_sync.expect
+    expect(page.get_by_label("Command")).to_have_value("lunch with Bob at noon", timeout=15000)
+    page.wait_for_timeout(500)
+    assert router.seen == []
+    page.get_by_role("button", name="Send", exact=True).click()
+    expect(page.locator("#command-understood")).to_contain_text("Book 'Lunch'", timeout=15000)
+    assert "Nothing changes until you confirm." in spoken(page)[-1]["text"]
+
+
+def test_speech_is_primed_inside_the_talk_tap_so_iOS_may_speak_later(open_page):
+    page = open_page()
+    before = page.evaluate("window.__primes")
+    page.locator("#talk").click()
+    assert page.evaluate("window.__primes") > before  # counted by the time the tap has returned
 
 
 def test_an_empty_transcript_says_nothing_was_heard_and_sends_no_command(open_page, router, stand_in_files):
@@ -303,6 +344,60 @@ def test_a_recording_the_laptop_cannot_read_gets_the_reason_and_sends_nothing(op
     talk.click()
     playwright_sync.expect(page.locator("#command-reply")).to_contain_text("could not be read. Try again.")
     assert router.seen == []
+
+
+def test_the_recording_stops_by_itself_after_60_seconds_and_the_transcript_waits_in_the_box(
+        open_page, stand_in_files):
+    page = open_page(clock=True)
+    expect = playwright_sync.expect
+    talk = page.locator("#talk")
+    talk.click()
+    page.clock.run_for(59_000)
+    expect(talk).to_have_attribute("aria-pressed", "true")  # still recording at 59 seconds
+    page.clock.run_for(2_000)
+    expect(page.get_by_label("Command")).to_have_value("lunch with Bob at noon", timeout=15000)
+    expect(page.locator("#command-reply")).to_contain_text("Check what was heard")
+    expect(talk).to_have_attribute("aria-pressed", "false")
+    assert microphone_released(page)
+    assert received_count(stand_in_files) == 1
+
+
+def test_leaving_the_page_while_talking_releases_the_microphone_and_sends_nothing(open_page, stand_in_files):
+    page = open_page()
+    talk = page.locator("#talk")
+    talk.click()
+    page.wait_for_timeout(800)
+    assert not microphone_released(page)
+    page.evaluate("window.dispatchEvent(new Event('pagehide'))")
+    playwright_sync.expect(talk).to_have_attribute("aria-pressed", "false")
+    assert microphone_released(page), "the microphone stayed open after the page was left"
+    page.wait_for_timeout(1500)
+    assert received_count(stand_in_files) == 0
+    assert page.get_by_label("Command").input_value() == ""
+
+
+def test_hiding_the_page_while_talking_releases_the_microphone_and_sends_nothing(open_page, stand_in_files):
+    page = open_page()
+    talk = page.locator("#talk")
+    talk.click()
+    page.wait_for_timeout(800)
+    page.evaluate("""() => {
+      Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+      document.dispatchEvent(new Event('visibilitychange'));
+    }""")
+    playwright_sync.expect(talk).to_have_attribute("aria-pressed", "false")
+    assert microphone_released(page), "the microphone stayed open while the page was hidden"
+    page.wait_for_timeout(1500)
+    assert received_count(stand_in_files) == 0
+
+
+def test_a_recorder_that_will_not_start_is_explained_and_the_microphone_is_released(open_page):
+    page = open_page(recorder_start_error=True)
+    page.locator("#talk").click()
+    playwright_sync.expect(page.locator("#command-reply")).to_contain_text("cannot record")
+    playwright_sync.expect(page.locator("#talk")).to_have_attribute("aria-pressed", "false")
+    assert microphone_released(page)
 
 
 def test_stopping_the_microphone_on_sign_out(open_page):
@@ -354,6 +449,8 @@ def test_without_a_local_voice_replies_are_shown_and_not_spoken(open_page):
         talk.click()
         page.wait_for_timeout(1000)
         talk.click()
+        playwright_sync.expect(page.get_by_label("Command")).to_have_value("lunch with Bob at noon", timeout=15000)
+        page.get_by_role("button", name="Send", exact=True).click()
         playwright_sync.expect(page.locator("#command-understood")).to_contain_text("Book 'Lunch'", timeout=15000)
         page.locator("#command-cancel").click()
         playwright_sync.expect(page.locator("#command-reply")).to_have_text("Cancelled. Nothing was changed.")

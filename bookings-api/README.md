@@ -337,7 +337,7 @@ The family's web page. With the server running, open http://127.0.0.1:8000/ in a
 
 The server still listens on `127.0.0.1`, so only this machine can open the page. To use it from a phone on home Wi-Fi, see **Phones on home Wi-Fi** below.
 
-- **Talk** records a command by voice. Tap it to start and tap **Stop talking** to finish. The laptop turns the recording into text, which goes into the box and through the same flow as a typed command, so **Confirm** is still asked for. A recording stops by itself after 60 seconds. If there is no microphone, the browser has refused it, or the page is not https, the reply says so and nothing is sent.
+- **Talk** records a command by voice. Tap it to start and tap **Stop talking** to finish. The laptop turns the recording into text, and the text goes into the box. Nothing is sent yet: read it, correct it if needed, and tap **Send**. The command then goes through the same flow as a typed one, so **Confirm** is still asked for. A recording stops by itself after 60 seconds, and a recording is thrown away if the page is hidden or left. If there is no microphone, the browser has refused it, or the page is not https, the reply says so and nothing is sent.
 - **Mute replies** turns off reading aloud. Replies to a spoken command are read aloud with a voice on this device, and shown either way. With no voice on this device, replies are shown only, and the page says so. Typed commands are never read aloud.
 
 ## Typed commands
@@ -366,7 +366,11 @@ A Member types a command in plain English, in the week view's **Ask the agent** 
 
 Phones reach the server over https on the home Wi-Fi, with a certificate this laptop makes for itself. Browsers allow the microphone only on https pages, so Talk needs this set-up. Nothing goes to the internet: the certificate authority (CA) is made and kept on this laptop.
 
-**Development values.** The start Members' PIN `1234` and the admin panel's `admin` / `admin` are for local development only. Anyone on the home Wi-Fi who knows them can sign in as those Members or open the admin panel. Set `ADMIN_USER` and `ADMIN_PASSWORD` before any other use, and set the Members' PINs in the admin panel.
+**Development values.** The start Members' PIN `1234` and the admin panel's `admin` / `admin` are for local development only. Anyone on the home Wi-Fi who knows them can sign in as those Members or open the admin panel. Set `ADMIN_USER` and `ADMIN_PASSWORD` before any other use.
+
+**Set the PINs first.** While a Member's PIN is still `1234`, that Member can sign in only on this laptop, and their open sessions stop working on the Wi-Fi. A phone that tries is told to change the PIN in the admin panel. So sign in on the laptop, open the admin panel, and give each Member a PIN before a phone is set up for them.
+
+**The API documentation** (`/docs`, `/redoc`, `/openapi.json`) is for this laptop only. The server answers only to the LAN address, its `.local` name, `localhost` and the loopback addresses; any other host name in the request is refused with `400`.
 
 **The admin panel is for this laptop only while its password is the default.** `/admin` and `/admin/api` answer only to requests that come from this laptop itself, and say so to a phone (`403`). Forwarded headers are never trusted. Once `ADMIN_PASSWORD` is changed, the panel answers on the Wi-Fi too, behind its own sign-in.
 
@@ -388,13 +392,17 @@ cd bookings-api
 
 This writes four files into the git-ignored `bookings-api/tls/` folder: `ca.key` and `server.key` (mode `0600`, never served), `ca.crt` and `server.crt`. The server certificate is for the address, `localhost` and the name, and lasts 397 days. It prints the CA's SHA-256 fingerprint; keep it to check the phone against.
 
+The certificate authority (CA) is limited: it can sign only server certificates (`pathlen:0`), and only for `localhost`, `*.local` names and private IP addresses (127, 10, 172.16 to 172.31 and 192.168). The script accepts only a private address. It never changes the mode of a folder that already exists. It refuses to replace a CA: a `ca.key` without a `ca.crt`, or a `ca.crt` made before these limits, must be moved out of `tls/` by hand first, and then the phones need the new `ca.crt`.
+
+**Keep `ca.key` private.** Anyone holding it can make a certificate that a phone which trusts this CA accepts for any name in those ranges. Keep it on this laptop, do not copy it, and never share the folder. Only `ca.crt` goes to a phone.
+
 **3. Start the server on the Wi-Fi:**
 
 ```bash
-./start_lan.sh                         # https://192.168.1.20:8443/ on the Wi-Fi, https://localhost:8443/ here
+./start_lan.sh                         # https://192.168.1.20:8443/ on the Wi-Fi, and here at the same address
 ```
 
-The server reads no forwarded headers and is started with `--no-proxy-headers`. Stop it with Ctrl-C. The Terminal window must stay open while the family uses it.
+The server listens on the certificate's address only, so it is not reachable on other addresses, and `https://localhost:8443/` is not served. The laptop uses the same address as the phones. `start_lan.sh` refuses to start if that address is no longer one of this computer's addresses (the Wi-Fi address changed): make a new certificate for the new address first. It reads no forwarded headers and is started with `--no-proxy-headers`. Stop it with Ctrl-C. The Terminal window must stay open while the family uses it.
 
 **4a. iPhone (Safari)**
 
@@ -409,11 +417,13 @@ The server reads no forwarded headers and is started with `--no-proxy-headers`. 
 2. Settings, **Security** (on some phones **Security & privacy**), **More security settings**, **Encryption & credentials**, **Install a certificate**, **CA certificate**. Choose **Install anyway** and pick `ca.crt` from Downloads. Menu names differ by Android version and maker.
 3. Open `https://192.168.1.20:8443/`. It opens without a warning. Sign in. The first tap of **Talk** asks for the microphone: allow it.
 
-Check the CA when you install it: if the phone shows the certificate's details, its SHA-256 fingerprint must match the one `make_certificate.sh` printed. The first download happens over a connection the phone cannot check yet, so do it on the home Wi-Fi only.
+**The fingerprint check is required.** Before you trust the CA on a phone, look at its SHA-256 fingerprint on the phone (iPhone: the profile's **Certificate** details; Android: the certificate's details in the install or security screen) and check that it matches the one `make_certificate.sh` printed. Do not trust the CA until it does. The first download happens over a connection the phone cannot check yet, so do it on the home Wi-Fi only.
+
+**Remove the CA from a phone** when the family stops using the server, or if `ca.key` may have been exposed (then also make a new CA, after moving the old `tls/` folder away). iPhone: Settings, **General**, **VPN & Device Management**, open **Family Bookings local CA**, and tap **Remove Profile**. Android: Settings, **Security**, **More security settings**, **Encryption & credentials**, **Trusted credentials** (or **User credentials**), open **Family Bookings local CA**, and remove it. Menu names differ by Android version and maker.
 
 **What Talk does with the voice.** The phone records the command and sends the recording to this laptop only. The laptop turns it into text with faster-whisper's `base.en` model, which is in the local Hugging Face cache and is not downloaded by the app. The recording is held in memory, is never written to disk or logged, and is not sent to any remote service. Recordings are limited to 5 MB and 60 seconds. The text then goes through the command flow, so the masking and the Confirm step are the same as for a typed command.
 
-**Limits.** Speech is English only. Replies are read aloud only with a voice on the device that speaks them: a voice that sends the text to a remote service is never used. The certificate lasts 397 days; make a new one before it runs out.
+**Limits.** Speech is English only. Replies are read aloud only with a voice on the device that speaks them: a voice that sends the text to a remote service is never used. Every request body is limited to 5 MB, and the server transcribes at most two recordings at a time; a third waits for nothing and is refused at once. The certificate lasts 397 days; make a new one before it runs out.
 
 ## Seed script
 

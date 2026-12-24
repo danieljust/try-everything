@@ -38,6 +38,13 @@ DEFAULT_ENV_FILE = Path(__file__).parent / ".env"  # read at start-up when prese
 STATIC_DIR = Path(__file__).parent / "static"  # the admin panel's page, script and style
 TLS_DIR = Path(__file__).parent / "tls"  # made by make_certificate.sh; git-ignored; only ca.crt is ever served
 LOOPBACK = {"127.0.0.1", "::1"}  # the laptop itself; forwarded headers are never looked at
+LOOPBACK_NAMES = {"localhost", "127.0.0.1", "::1"}  # host names the laptop answers to, whatever else is set
+LAPTOP_ONLY_DOCS = ("/docs", "/redoc", "/openapi.json")  # the API's own documentation: the laptop reads it
+DEFAULT_PIN_FROM_LAPTOP = (
+    "This Member still has the default PIN, so signing in works only on this computer. "
+    "Sign in on the laptop and change the PIN in the admin panel first."
+)
+UNEXPECTED_HOST = "Unexpected host name. Open the address the laptop printed."
 ADMIN_FROM_LAPTOP_ONLY = (
     "The admin panel opens only on this computer while the admin password is the default. "
     "Set ADMIN_PASSWORD first."
@@ -125,6 +132,73 @@ def hash_pin(pin: str, salt: bytes) -> str:
 
 def pin_matches(pin: str, salt_hex: str, digest_hex: str) -> bool:
     return hmac.compare_digest(hash_pin(pin, bytes.fromhex(salt_hex)), digest_hex)
+
+
+def from_laptop(request: Request) -> bool:
+    """True only for a connection from the laptop itself. The connection's own address is the only evidence."""
+    return request.client is not None and request.client.host in LOOPBACK
+
+
+def host_name(header: str) -> str:
+    """The name part of a Host header: no port, and no brackets around an IPv6 address."""
+    if header.startswith("["):
+        return header[1:].split("]", 1)[0].lower()
+    return header.rsplit(":", 1)[0].lower() if header.count(":") == 1 else header.lower()
+
+
+class BodyLimit:
+    """Refuses a request whose body is over speech.MAX_AUDIO_BYTES before any route reads it or checks a sign-in.
+
+    A declared length over the limit is refused without reading anything. Without one (a chunked body), the bytes
+    are counted as they arrive, and the request is refused once they pass the limit.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        limit = speech.MAX_AUDIO_BYTES
+        declared = dict(scope.get("headers", [])).get(b"content-length", b"").decode("latin-1")
+        if declared.isdigit() and int(declared) > limit:
+            return await self._too_large(scope, receive, send, limit)
+        seen = 0
+        over = False  # set when the body passes the limit: the app is told the client went away, and its reply is dropped
+        started = False  # whether a reply has gone out before the limit was reached
+
+        async def counting_receive():
+            nonlocal seen, over
+            if over:
+                return {"type": "http.disconnect"}
+            message = await receive()
+            if message["type"] == "http.request":
+                seen += len(message.get("body", b""))
+                if seen > limit:
+                    over = True
+                    return {"type": "http.disconnect"}
+            return message
+
+        async def guarded_send(message):
+            nonlocal started
+            if over:
+                return  # the reply is the 413 below, not whatever the route made of the cut-off body
+            if message["type"] == "http.response.start":
+                started = True
+            await send(message)
+
+        try:
+            await self.app(scope, counting_receive, guarded_send)
+        except Exception:
+            if not over:
+                raise  # only the cut-off body's own error is turned into a 413
+        if over and not started:
+            await self._too_large(scope, receive, send, limit)
+
+    async def _too_large(self, scope, receive, send, limit):
+        reply = JSONResponse(status_code=413, content={
+            "detail": f"The request is too large. The limit is {limit // (1024 * 1024)} MB."})
+        await reply(scope, receive, send)
 
 
 def token_digest(token: str) -> str:
@@ -324,6 +398,7 @@ def create_app(
     call_router = router or (lambda body: commands.post_router(router_url, router_key, body))
     tracer = tracer if tracer is not None else commands.tracer_from_env()
     transcribe = transcriber if transcriber is not None else speech.Transcriber()
+    admission = speech.Admission(limit=2)
     tls_folder = Path(os.environ.get("BOOKINGS_TLS_FOLDER") or TLS_DIR)
     proposals: dict[str, Proposal] = {}  # in memory: a restart drops the proposals, so nothing is changed by them
     proposals_lock = threading.Lock()
@@ -398,14 +473,24 @@ def create_app(
     app = FastAPI(title="Bookings")
     origins = os.environ.get("CORS_ORIGINS", DEFAULT_CORS_ORIGINS)
     listed = [o.strip() for o in origins.split(",") if o.strip() and o.strip() != "*"]  # a wildcard never allowed
+    # Host names the server answers to when the LAN is set up (start_lan.sh sets them: the certificate's address and
+    # name). Unset, no Host check is made, as in the tests' own client.
+    lan_names = {name.strip().lower() for name in os.environ.get("BOOKINGS_ALLOWED_HOSTS", "").split(",") if name.strip()}
+
     @app.middleware("http")
-    async def admin_from_this_computer_only(request: Request, call_next):
-        # While the admin password is the default, the panel answers only to the laptop itself. The address is the
-        # connection's own; forwarded headers are never trusted, so a phone cannot claim to be the laptop.
+    async def laptop_rules(request: Request, call_next):
+        # The address is the connection's own; forwarded headers are never trusted, so a phone cannot claim to be the
+        # laptop. The panel answers only to the laptop while its password is the default; the API documentation
+        # always does; and with the LAN names set, a Host header that is neither those nor loopback is refused.
         path = request.scope["path"]
+        laptop = from_laptop(request)
+        if lan_names:
+            if host_name(request.headers.get("host", "")) not in LOOPBACK_NAMES | lan_names:
+                return JSONResponse(status_code=400, content={"detail": UNEXPECTED_HOST})
+        if path in LAPTOP_ONLY_DOCS and not laptop:
+            return JSONResponse(status_code=404, content={"detail": "Not found."})
         if (path == "/admin" or path.startswith("/admin/")) and admin_password == DEFAULT_ADMIN_PASSWORD:
-            address = request.client.host if request.client else None
-            if address not in LOOPBACK:
+            if not laptop:
                 return JSONResponse(status_code=403, content={"detail": ADMIN_FROM_LAPTOP_ONLY})
         return await call_next(request)
 
@@ -416,6 +501,17 @@ def create_app(
         allow_headers=["Content-Type", "Authorization"],
         allow_credentials=True,
     )
+    app.add_middleware(BodyLimit)  # added last, so it is the outermost: the size is checked before anything else
+
+    default_pin_checks: dict[tuple[str, str], bool] = {}  # (salt, digest) -> is the PIN the default; scrypt once each
+
+    def has_default_pin(salt: str | None, digest: str | None) -> bool:
+        if digest is None or salt is None:
+            return False
+        key = (salt, digest)
+        if key not in default_pin_checks:
+            default_pin_checks[key] = pin_matches(DEFAULT_PIN, salt, digest)
+        return default_pin_checks[key]
 
     def presented_token(request: Request) -> str | None:
         """The bearer token if one is sent, else the session cookie."""
@@ -425,18 +521,21 @@ def create_app(
         return request.cookies.get(SESSION_COOKIE) or None
 
     def signed_in(request: Request) -> Member:
-        """Every booking route depends on this: no valid session, no access."""
+        """Every booking route depends on this: no valid session, no access. A Member whose PIN is still the default
+        is signed in on the laptop only, so their sessions work there and nowhere else until the PIN is changed."""
         token = presented_token(request)
         row = None
         if token:
             with connect() as db:
                 row = db.execute(
-                    "SELECT m.id, m.name FROM sessions s JOIN members m ON m.id = s.member_id "
+                    "SELECT m.id, m.name, m.pin_salt, m.pin_hash FROM sessions s JOIN members m ON m.id = s.member_id "
                     "WHERE s.token_hash = ? AND m.removed = 0",
                     (token_digest(token),),
                 ).fetchone()
         if row is None:
             raise HTTPException(status_code=401, detail="Sign in first.", headers={"WWW-Authenticate": "Bearer"})
+        if not from_laptop(request) and has_default_pin(row["pin_salt"], row["pin_hash"]):
+            raise HTTPException(status_code=403, detail=DEFAULT_PIN_FROM_LAPTOP)
         return Member(row["id"], row["name"])
 
     def start_attempt(key: str, now: float) -> tuple[PinFailures | None, int]:
@@ -506,6 +605,8 @@ def create_app(
             finish_attempt(key, attempt, clock(), matched)
         if not matched:
             return JSONResponse(status_code=401, content={"detail": "Wrong member or PIN."})
+        if not from_laptop(request) and has_default_pin(row["pin_salt"], row["pin_hash"]):
+            return JSONResponse(status_code=403, content={"detail": DEFAULT_PIN_FROM_LAPTOP})
 
         token = secrets.token_urlsafe(32)
         with connect() as db:
@@ -1082,25 +1183,31 @@ def create_app(
         if not media.startswith("audio/"):
             return JSONResponse(status_code=415, content={
                 "detail": "Send the recording as audio, for example audio/webm or audio/mp4."})
-        declared = request.headers.get("content-length", "")
-        if declared.isdigit() and int(declared) > speech.MAX_AUDIO_BYTES:
-            return too_large
-        data = bytearray()
-        async for chunk in request.stream():
-            data.extend(chunk)
-            if len(data) > speech.MAX_AUDIO_BYTES:
-                return too_large
-        if not data:
-            return JSONResponse(status_code=422, content={"detail": "The recording is empty. Try again."})
-        try:
-            text = await run_in_threadpool(transcribe, bytes(data))
-        except (speech.RecordingUnreadable, speech.RecordingTooLong) as problem:
-            return JSONResponse(status_code=422, content={"detail": str(problem)})
-        except speech.SpeechUnavailable as problem:
-            return JSONResponse(status_code=503, content={"detail": str(problem)})
-        except Exception:  # never log or show what went wrong inside: it could hold the recording
+        if not admission.enter():  # one being transcribed and one waiting: a third is refused without waiting
             return JSONResponse(status_code=503, content={
-                "detail": "Speech could not be done right now. Try again, or type the command."})
+                "detail": "Speech is busy with two recordings. Try again in a moment."})
+        try:
+            declared = request.headers.get("content-length", "")
+            if declared.isdigit() and int(declared) > speech.MAX_AUDIO_BYTES:
+                return too_large
+            data = bytearray()
+            async for chunk in request.stream():
+                data.extend(chunk)
+                if len(data) > speech.MAX_AUDIO_BYTES:
+                    return too_large
+            if not data:
+                return JSONResponse(status_code=422, content={"detail": "The recording is empty. Try again."})
+            try:
+                text = await run_in_threadpool(transcribe, bytes(data))
+            except (speech.RecordingUnreadable, speech.RecordingTooLong) as problem:
+                return JSONResponse(status_code=422, content={"detail": str(problem)})
+            except speech.SpeechUnavailable as problem:
+                return JSONResponse(status_code=503, content={"detail": str(problem)})
+            except Exception:  # never log or show what went wrong inside: it could hold the recording
+                return JSONResponse(status_code=503, content={
+                    "detail": "Speech could not be done right now. Try again, or type the command."})
+        finally:
+            admission.leave()
         return JSONResponse(content={"text": text})
 
     @app.get("/ca.crt", include_in_schema=False, responses={404: {"description": "No certificate made yet."}})

@@ -725,6 +725,14 @@ function localVoice() {
   return local.find((voice) => /^en/i.test(voice.lang)) || local[0] || null;
 }
 
+// iOS lets speech start only inside a tap, so the first tap of Talk or Send says nothing, to unlock it for later replies.
+function primeSpeech() {
+  if (!localVoice()) return;
+  const silence = new SpeechSynthesisUtterance("");
+  silence.volume = 0;
+  window.speechSynthesis.speak(silence);
+}
+
 function speakReply(text) {
   const voice = localVoice();
   if (!voice || state.muted) return;
@@ -768,6 +776,7 @@ async function whileCommandBusy(action) {
 $("command-form").addEventListener("submit", (event) => {
   event.preventDefault();
   const form = event.currentTarget;
+  primeSpeech();  // inside the tap that sent it
   // A transcript from Talk is marked spoken; a typed command is not, and a new command sets this afresh.
   state.spoken = state.nextSpoken;
   state.nextSpoken = false;
@@ -916,16 +925,22 @@ async function startTalking() {
     showNotice(NO_RECORDER);
     return;
   }
+  recorder.addEventListener("dataavailable", (event) => {
+    if (event.data && event.data.size > 0) talk.chunks.push(event.data);
+  });
+  recorder.addEventListener("stop", finishTalking);
+  try {
+    recorder.start();
+  } catch (error) {  // a browser may refuse to start a recorder even when it exists
+    stream.getTracks().forEach((track) => track.stop());
+    showNotice(NO_RECORDER);
+    return;
+  }
   talk.stream = stream;
   talk.recorder = recorder;
   talk.chunks = [];
   talk.type = type;
   talk.discard = false;
-  recorder.addEventListener("dataavailable", (event) => {
-    if (event.data && event.data.size > 0) talk.chunks.push(event.data);
-  });
-  recorder.addEventListener("stop", finishTalking);
-  recorder.start();
   setTalkButton(true);
   showNotice("Listening. Tap Stop talking when you are done.");
   talk.timer = setTimeout(() => {
@@ -996,13 +1011,15 @@ async function sendRecording(blob) {
     showNotice(NOTHING_HEARD);
     return;
   }
-  const form = $("command-form");
-  form.elements.text.value = text;  // the transcript goes into the box, and through the command flow from here
+  // The transcript goes into the box. The Member reads it and taps Send, which is what sends it; that command's
+  // reply is spoken, because it began as a recording.
+  $("command-form").elements.text.value = text;
   state.nextSpoken = true;
-  form.requestSubmit();
+  showNotice("Check what was heard, then tap Send.");
 }
 
 talkButton().addEventListener("click", () => {
+  primeSpeech();  // inside the tap, for iOS
   if (talk.recorder && talk.recorder.state === "recording") {
     stopTalking();
   } else {
@@ -1014,7 +1031,12 @@ window.addEventListener("pagehide", abandonTalking);
 
 window.addEventListener("focus", refreshWhenBackInView);
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden) refreshWhenBackInView();
+  // A page hidden while recording stops and throws away the recording, and releases the microphone.
+  if (document.hidden) {
+    abandonTalking();
+  } else {
+    refreshWhenBackInView();
+  }
 });
 
 // Start: a browser that is already signed in opens on this week; otherwise the sign-in form is shown.

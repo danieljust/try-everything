@@ -3,6 +3,8 @@ The recording is never written to disk, logged or sent anywhere, and the limits 
 
 import logging
 import os
+import threading
+import time
 
 import pytest
 from fastapi.testclient import TestClient
@@ -175,3 +177,51 @@ def test_the_recording_is_never_sent_to_the_model_router_or_langfuse(tmp_path, s
         test_client.post("/transcribe", content=SECRET_AUDIO, headers={"Content-Type": WEBM})
 
     assert routed == []
+
+
+def test_one_recording_runs_and_one_waits_and_a_third_is_refused_at_once(tmp_path, sign_in):
+    """Two recordings may be in hand at once (one being transcribed, one waiting for it); a third gets 503 straight
+    away, without a worker thread or a turn at the model."""
+    release = threading.Event()
+    started = threading.Semaphore(0)
+
+    class Blocking:
+        def __call__(self, data: bytes) -> str:
+            started.release()
+            assert release.wait(10), "the test never let the recording finish"
+            return "lunch"
+
+    app = create_app(db_path=tmp_path / "busy.db", transcriber=Blocking())
+    results = []
+    with TestClient(app, client=LAPTOP) as test_client:
+        sign_in(test_client)
+
+        def send():
+            results.append(test_client.post("/transcribe", content=SECRET_AUDIO, headers={"Content-Type": WEBM}))
+
+        first = threading.Thread(target=send)
+        second = threading.Thread(target=send)
+        first.start()
+        assert started.acquire(timeout=10)  # the first recording is being transcribed
+        second.start()
+        time.sleep(0.5)  # the second is admitted and waits for the model
+        third = test_client.post("/transcribe", content=SECRET_AUDIO, headers={"Content-Type": WEBM})
+        release.set()
+        first.join(10)
+        second.join(10)
+
+    assert third.status_code == 503
+    assert "busy" in third.json()["detail"].lower()
+    assert sorted(reply.status_code for reply in results) == [200, 200]
+
+
+def test_a_refused_recording_leaves_the_admission_free_for_the_next(tmp_path, sign_in, monkeypatch):
+    """Admission is released however a recording ends, so a refused one does not use up a place."""
+    monkeypatch.setattr(speech, "MAX_AUDIO_BYTES", 100)
+    stand_in = StandIn()
+    app = create_app(db_path=tmp_path / "free.db", transcriber=stand_in)
+    with TestClient(app, client=LAPTOP) as test_client:
+        sign_in(test_client)
+        for _ in range(3):
+            assert test_client.post("/transcribe", content=b"x" * 101, headers={"Content-Type": WEBM}).status_code == 413
+        assert test_client.post("/transcribe", content=b"x" * 50, headers={"Content-Type": WEBM}).status_code == 200

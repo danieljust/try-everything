@@ -5,6 +5,19 @@ from main import create_app
 
 
 @pytest.fixture(autouse=True)
+def test_clients_are_the_laptop_unless_a_test_says_otherwise(monkeypatch):
+    """A TestClient connects from the laptop's own address, as the real laptop browser does, so the default-PIN and
+    admin rules see the laptop. The tests of phones (tests/test_lan.py) name their address explicitly."""
+    original = TestClient.__init__
+
+    def laptop_by_default(self, *args, **kwargs):
+        kwargs.setdefault("client", ("127.0.0.1", 50000))
+        original(self, *args, **kwargs)
+
+    monkeypatch.setattr(TestClient, "__init__", laptop_by_default)
+
+
+@pytest.fixture(autouse=True)
 def isolated_database(tmp_path, monkeypatch):
     """Even an app built with no arguments must never touch the real data file."""
     monkeypatch.setenv("BOOKINGS_DB", str(tmp_path / "guard.db"))

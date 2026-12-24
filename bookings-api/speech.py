@@ -40,28 +40,66 @@ def load_base_en():
     return WhisperModel(MODEL_NAME, device="cpu", compute_type="int8", local_files_only=True)
 
 
-def decode(data: bytes):
-    """The recording as 16 kHz mono float32 samples, from any format PyAV reads (webm, mp4, wav). In memory only."""
+def decode(data: bytes, max_samples: int | None = None):
+    """The recording as 16 kHz mono float32 samples, from any format PyAV reads (webm, mp4, wav). In memory only.
+
+    Decoding stops as soon as the recording is longer than max_samples, so a long recording is never decoded whole.
+    """
     import av
     import numpy as np
     from av.audio.resampler import AudioResampler
 
+    if max_samples is None:
+        max_samples = MAX_AUDIO_SECONDS * SAMPLE_RATE  # read now, so a test can change the limit
+    too_long = RecordingTooLong(f"Recordings can be at most {seconds_text(MAX_AUDIO_SECONDS)}. Try a shorter one.")
     try:
         chunks = []
+        total = 0
         with av.open(io.BytesIO(data)) as container:
             stream = container.streams.audio[0]
             resampler = AudioResampler(format="s16", layout="mono", rate=SAMPLE_RATE)
             for frame in container.decode(stream):
                 for converted in resampler.resample(frame):
-                    chunks.append(converted.to_ndarray())
+                    array = converted.to_ndarray()
+                    total += array.shape[1]
+                    if total > max_samples:
+                        raise too_long
+                    chunks.append(array)
             for converted in resampler.resample(None):  # whatever the resampler still holds
-                chunks.append(converted.to_ndarray())
+                array = converted.to_ndarray()
+                total += array.shape[1]
+                if total > max_samples:
+                    raise too_long
+                chunks.append(array)
         samples = np.concatenate(chunks, axis=1)[0] if chunks else np.zeros(0, dtype=np.int16)
+    except RecordingTooLong:
+        raise
     except Exception:  # the error text could hold the recording's details, so none of it is kept
         raise RecordingUnreadable("The recording could not be read. Try again.") from None
     if samples.size == 0:
         raise RecordingUnreadable("The recording has no sound. Try again.")
     return samples.astype(np.float32) / 32768.0
+
+
+class Admission:
+    """How many recordings may be in hand at once: one being transcribed and one waiting for it. A recording that
+    arrives after that is refused at once, so it holds no worker thread."""
+
+    def __init__(self, limit: int = 2):
+        self._limit = limit
+        self._count = 0
+        self._lock = threading.Lock()
+
+    def enter(self) -> bool:
+        with self._lock:
+            if self._count >= self._limit:
+                return False
+            self._count += 1
+            return True
+
+    def leave(self) -> None:
+        with self._lock:
+            self._count -= 1
 
 
 class Transcriber:
@@ -74,8 +112,6 @@ class Transcriber:
 
     def __call__(self, data: bytes) -> str:
         audio = decode(data)
-        if len(audio) > MAX_AUDIO_SECONDS * SAMPLE_RATE:
-            raise RecordingTooLong(f"Recordings can be at most {seconds_text(MAX_AUDIO_SECONDS)}. Try a shorter one.")
         with self._lock:
             if self._model is None:
                 try:
