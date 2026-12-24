@@ -36,6 +36,23 @@
       <label class="only-mine"><input type="checkbox" id="only-mine"> Only mine</label>
     </section>
 
+    <section id="command-section" aria-labelledby="command-title">
+      <h2 id="command-title">Ask the agent</h2>
+      <form id="command-form">
+        <label>Command <textarea name="text" rows="2" maxlength="500" required
+          placeholder="For example: lunch with Bob at noon on Friday"></textarea></label>
+        <button type="submit" id="command-send">Send</button>
+      </form>
+      <p id="command-reply" role="status" aria-live="polite"></p>
+      <div id="command-proposal" hidden>
+        <p id="command-understood"></p>
+        <p class="command-actions">
+          <button type="button" id="command-confirm">Confirm</button>
+          <button type="button" id="command-cancel">Cancel</button>
+        </p>
+      </div>
+    </section>
+
     <div id="days"></div>
 
     <details id="notices">
