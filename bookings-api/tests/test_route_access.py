@@ -16,6 +16,8 @@ OPEN_ROUTES = {
     ("GET", "/"),
     ("GET", "/week.js"),
     ("GET", "/week.css"),
+    ("GET", "/fonts/bricolage-grotesque-latin-wght-normal.woff2"),  # the week view's font files
+    ("GET", "/fonts/bricolage-grotesque-latin-ext-wght-normal.woff2"),
     ("GET", "/admin"),
     ("GET", "/ca.crt"),
 }
