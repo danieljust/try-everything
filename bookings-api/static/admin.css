@@ -1,35 +1,51 @@
-/* Admin panel. The same colour tokens and controls as the week view (week.css). */
+/* Admin panel. The same font, colours and round controls as the week view (week.css). */
+
+@font-face {
+  font-family: "Bricolage";
+  font-weight: 200 800;
+  font-display: swap;
+  src: url("/fonts/bricolage-grotesque-latin-wght-normal.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+20AC, U+2122, U+2212;
+}
+
+@font-face {
+  font-family: "Bricolage";
+  font-weight: 200 800;
+  font-display: swap;
+  src: url("/fonts/bricolage-grotesque-latin-ext-wght-normal.woff2") format("woff2");
+  unicode-range: U+0100-02BA, U+1E00-1EFF, U+2020, U+20A0-20AB, U+2C60-2C7F, U+A720-A7FF;
+}
 
 :root {
   color-scheme: light dark;
-  --ground: #f3f4f7;
+  --ground: #f4f1ec;
   --surface: #ffffff;
-  --sunken: #eef0f4;
-  --ink: #1b1d22;
-  --muted: #5a5f6b;
-  --line: #dfe2e8;
-  --field-line: #8b919e;
-  --accent: #0a5fc2;
+  --sunken: #ebe7e0;
+  --ink: #14110f;
+  --muted: #645d55;
+  --line: #d9d3ca;
+  --field-line: #14110f;
+  --accent: #14110f;
   --accent-ink: #ffffff;
-  --accent-text: #0a55ae;
-  --danger: #a8232b;
+  --accent-text: #14110f;
+  --danger: #a31d10;
   --warn-ink: #7a4200;
   --warn-ground: #fff1da;
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --ground: #121317;
-    --surface: #1b1d23;
-    --sunken: #242730;
-    --ink: #eceef2;
-    --muted: #a7adba;
-    --line: #30343e;
-    --field-line: #6d7483;
-    --accent: #6cb0ff;
-    --accent-ink: #08182d;
-    --accent-text: #8cc2ff;
-    --danger: #ff9a9a;
+    --ground: #101126;
+    --surface: #232648;
+    --sunken: #2d3058;
+    --ink: #f4f5ff;
+    --muted: #b9bdd6;
+    --line: #3b3f6b;
+    --field-line: #8c90bd;
+    --accent: #f4f5ff;
+    --accent-ink: #14162b;
+    --accent-text: #f4f5ff;
+    --danger: #ffb0a8;
     --warn-ink: #ffd59a;
     --warn-ground: #3a2a10;
   }
@@ -47,7 +63,7 @@ body {
   max-width: 40rem;
   margin: 0 auto;
   padding: 16px 12px 32px;
-  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  font-family: "Bricolage", system-ui, sans-serif;
   line-height: 1.4;
   color: var(--ink);
   background: var(--ground);
@@ -73,7 +89,7 @@ h2 {
   color: var(--warn-ink);
   background: var(--warn-ground);
   padding: 8px 12px;
-  border-radius: 8px;
+  border-radius: 16px;
   font-size: 0.875rem;
 }
 
@@ -103,7 +119,7 @@ input {
   color: var(--ink);
   background: var(--surface);
   border: 1px solid var(--field-line);
-  border-radius: 8px;
+  border-radius: 999px;
 }
 
 button {
@@ -115,7 +131,7 @@ button {
   color: var(--accent-text);
   background: var(--surface);
   border: 1px solid var(--line);
-  border-radius: 8px;
+  border-radius: 999px;
   cursor: pointer;
 }
 
@@ -145,7 +161,7 @@ ul {
   margin: 12px 0 0;
   background: var(--surface);
   border: 1px solid var(--line);
-  border-radius: 12px;
+  border-radius: 24px;
 }
 
 ul:empty {

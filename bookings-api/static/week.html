@@ -10,7 +10,7 @@
 <body>
   <header>
     <h1>Family bookings</h1>
-    <p id="who-line" hidden>Signed in as <span id="who"></span>. <button type="button" id="unread-jump" hidden></button> <button type="button" id="sign-out">Sign out</button></p>
+    <p id="who-line" hidden><span class="signed">Signed in as <span id="who"></span>.</span> <button type="button" id="unread-jump" hidden></button> <button type="button" id="sign-out">Sign out</button></p>
   </header>
 
   <p id="status" role="status" aria-live="polite"></p>
@@ -26,13 +26,12 @@
 
   <div id="app" hidden>
     <section id="week-controls">
+      <p id="week-range"></p>
       <div class="row">
         <button type="button" id="previous-week">Previous week</button>
         <button type="button" id="this-week">This week</button>
         <button type="button" id="next-week">Next week</button>
-        <button type="button" id="toggle-new" aria-expanded="false" aria-controls="new-section">New booking</button>
       </div>
-      <p id="week-range"></p>
       <label class="only-mine"><input type="checkbox" id="only-mine"> Only mine</label>
     </section>
 
@@ -57,18 +56,19 @@
       </form>
     </section>
 
+    <nav id="day-strip" aria-label="Days of the week"></nav>
+
+    <div id="days"></div>
+
+    <ul id="legend" aria-label="Colours"></ul>
+
+    <details id="notices">
+      <summary>Notices <span id="notices-count">0 unread</span></summary>
+      <ul id="notice-list"></ul>
+    </details>
+
     <section id="command-section" aria-labelledby="command-title">
-      <h2 id="command-title">Ask the agent</h2>
-      <form id="command-form">
-        <label>Command <textarea name="text" rows="2" maxlength="500" required
-          placeholder="For example: lunch with Bob at noon on Friday"></textarea></label>
-        <div class="command-row">
-          <button type="submit" id="command-send">Send</button>
-          <button type="button" id="talk" aria-pressed="false">Talk</button>
-          <button type="button" id="mute-replies" aria-pressed="false">Mute replies</button>
-        </div>
-      </form>
-      <p id="speech-note" hidden>Replies are shown only: no local voice reads them.</p>
+      <h2 id="command-title" class="sr-only">Ask the agent</h2>
       <p id="command-reply" role="status" aria-live="polite"></p>
       <div id="command-proposal" hidden>
         <p id="command-understood"></p>
@@ -77,14 +77,16 @@
           <button type="button" id="command-cancel">Cancel</button>
         </p>
       </div>
+      <form id="command-form">
+        <button type="button" id="toggle-new" aria-label="New booking" aria-expanded="false" aria-controls="new-section"></button>
+        <label><span class="sr-only">Command</span> <textarea name="text" rows="1" maxlength="500" required
+          placeholder="Book by typing"></textarea></label>
+        <button type="submit" id="command-send">Send</button>
+        <button type="button" id="talk" aria-pressed="false">Talk</button>
+        <button type="button" id="mute-replies" aria-pressed="false">Mute replies</button>
+        <p id="speech-note" hidden>Replies are shown only: no local voice reads them.</p>
+      </form>
     </section>
-
-    <div id="days"></div>
-
-    <details id="notices">
-      <summary>Notices <span id="notices-count">0 unread</span></summary>
-      <ul id="notice-list"></ul>
-    </details>
   </div>
 
   <script src="/week.js"></script>

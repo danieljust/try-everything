@@ -1,36 +1,50 @@
-/* Family bookings week view. The days stack at every width, so an open edit form has room.
+/* Family bookings week view. Seven days in order with the selected one wide; on a phone, a day strip and one day.
    Colours are tokens that follow the system's light or dark setting; admin.css uses the same ones. */
+
+@font-face {
+  font-family: "Bricolage";
+  font-weight: 200 800;
+  font-display: swap;
+  src: url("/fonts/bricolage-grotesque-latin-wght-normal.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+20AC, U+2122, U+2212;
+}
+
+@font-face {
+  font-family: "Bricolage";
+  font-weight: 200 800;
+  font-display: swap;
+  src: url("/fonts/bricolage-grotesque-latin-ext-wght-normal.woff2") format("woff2");
+  unicode-range: U+0100-02BA, U+1E00-1EFF, U+2020, U+20A0-20AB, U+2C60-2C7F, U+A720-A7FF;
+}
 
 :root {
   color-scheme: light dark;
-  --ground: #f3f4f7;
+  --ground: #f4f1ec;
   --surface: #ffffff;
-  --sunken: #eef0f4;
-  --ink: #1b1d22;
-  --muted: #5a5f6b;
-  --line: #dfe2e8;
-  --field-line: #8b919e;
-  --accent: #0a5fc2;
-  --accent-ink: #ffffff;
-  --accent-text: #0a55ae;
-  --danger: #a8232b;
-  --today: #e8f1fd;
+  --ink: #14110f;
+  --ink-inverse: #ffffff;
+  --muted: #645d55;
+  --line: #d9d3ca;
+  --field-line: #14110f;
+  --talk: #14110f;
+  --talk-ink: #ffffff;
+  --danger: #a31d10;
+  --on-color: #14110f;
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --ground: #121317;
-    --surface: #1b1d23;
-    --sunken: #242730;
-    --ink: #eceef2;
-    --muted: #a7adba;
-    --line: #30343e;
-    --field-line: #6d7483;
-    --accent: #6cb0ff;
-    --accent-ink: #08182d;
-    --accent-text: #8cc2ff;
-    --danger: #ff9a9a;
-    --today: #1c2a41;
+    --ground: #101126;
+    --surface: #232648;
+    --ink: #f4f5ff;
+    --ink-inverse: #14162b;
+    --muted: #b9bdd6;
+    --line: #3b3f6b;
+    --field-line: #8c90bd;
+    --talk: #a99bff;
+    --talk-ink: #14162b;
+    --danger: #ffb0a8;
+    --on-color: #14162b;
   }
 }
 
@@ -44,8 +58,8 @@
 
 body {
   margin: 0;
-  padding: 12px 12px 32px;
-  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  padding: 16px 16px 0;
+  font-family: "Bricolage", system-ui, sans-serif;
   font-size: 16px;
   line-height: 1.4;
   color: var(--ink);
@@ -54,20 +68,29 @@ body {
 }
 
 ::selection {
-  background: var(--accent);
-  color: var(--accent-ink);
+  background: var(--ink);
+  color: var(--ink-inverse);
 }
 
 :focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 3px solid var(--talk);
   outline-offset: 2px;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
 header,
 #app,
 #sign-in,
 #status {
-  max-width: 760px;
+  max-width: 1440px;
   margin-left: auto;
   margin-right: auto;
 }
@@ -77,34 +100,34 @@ header {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 4px 12px;
-  margin-bottom: 8px;
+  gap: 8px 12px;
+  margin-bottom: 12px;
 }
 
 h1 {
-  font-size: 1.375rem;
-  letter-spacing: -0.01em;
+  font-size: 1.25rem;
+  font-weight: 800;
+  letter-spacing: -0.02em;
   margin: 0;
 }
 
 h2 {
-  font-size: 1rem;
   margin: 0;
+  font-size: 1rem;
 }
 
 #who-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
   margin: 0;
+}
+
+.signed {
   color: var(--muted);
   font-size: 0.875rem;
-}
-
-#who-line button {
-  margin-left: 6px;
-}
-
-#unread-jump {
-  background: var(--today);
-  border-color: var(--accent);
 }
 
 #status {
@@ -116,51 +139,58 @@ h2 {
   margin-bottom: 8px;
 }
 
-section,
-form {
-  min-width: 0;
+/* Controls: round, filled with the surface; submit buttons are filled with ink. */
+button,
+input,
+textarea {
+  font: inherit;
+  max-width: 100%;
+}
+
+button {
+  min-height: 44px;
+  min-width: 44px;
+  padding: 6px 16px;
+  font-weight: 700;
+  font-size: 0.9375rem;
+  color: var(--ink);
+  background: var(--surface);
+  border: 2px solid transparent;
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+button[type=submit],
+#command-confirm {
+  color: var(--ink-inverse);
+  background: var(--ink);
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 
 label {
   display: block;
   margin: 8px 0;
   font-size: 0.875rem;
-  font-weight: 600;
-}
-
-label.inline,
-label.choice,
-label.only-mine {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 40px;
-  margin: 0 12px 0 0;
-  font-size: 1rem;
-  font-weight: 400;
-}
-
-input,
-textarea,
-button {
-  font: inherit;
-  max-width: 100%;
+  font-weight: 700;
 }
 
 input:not([type=checkbox]),
 textarea {
   display: block;
   width: 100%;
-  min-height: 42px;
+  min-height: 44px;
   margin-top: 4px;
-  padding: 8px 10px;
+  padding: 8px 14px;
   font-size: 1rem;
   font-weight: 400;
   color: var(--ink);
   background: var(--surface);
-  border: 1px solid var(--field-line);
-  border-radius: 8px;
-  caret-color: var(--accent);
+  border: 2px solid var(--field-line);
+  border-radius: 22px;
 }
 
 ::placeholder {
@@ -172,68 +202,39 @@ input[type=checkbox] {
   width: 20px;
   height: 20px;
   margin: 0;
-  accent-color: var(--accent);
+  accent-color: var(--talk);
 }
 
 input:disabled {
-  color: var(--muted);
-  background: var(--sunken);
+  opacity: 0.6;
 }
 
-/* A quiet button by default; the one main action of each area is filled; anything that removes is red. */
-button {
-  min-height: 40px;
-  padding: 6px 14px;
-  font-weight: 600;
+label.inline,
+label.choice,
+label.only-mine {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  margin: 0 12px 0 0;
+  font-size: 1rem;
+  font-weight: 400;
+}
+
+label.only-mine {
+  margin: 0 0 0 auto;
+  padding: 0 16px;
   font-size: 0.9375rem;
-  color: var(--accent-text);
+  font-weight: 700;
   background: var(--surface);
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  cursor: pointer;
-}
-
-button:hover:not(:disabled) {
-  background: var(--sunken);
-}
-
-button[type=submit],
-#command-confirm,
-#toggle-new {
-  color: var(--accent-ink);
-  background: var(--accent);
-  border-color: var(--accent);
-}
-
-button[type=submit]:hover:not(:disabled),
-#command-confirm:hover:not(:disabled),
-#toggle-new:hover:not(:disabled) {
-  background: var(--accent);
-  filter: brightness(1.1);
-}
-
-button.danger {
-  color: var(--danger);
-}
-
-button:disabled {
-  opacity: 0.5;
-  cursor: default;
-}
-
-#sign-in,
-#command-section,
-#new-booking,
-#notices {
-  background: var(--surface);
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  padding: 12px;
-  margin-bottom: 12px;
+  border-radius: 999px;
 }
 
 #sign-in {
   max-width: 400px;
+  padding: 16px;
+  background: var(--surface);
+  border-radius: 24px;
 }
 
 #sign-in button {
@@ -241,35 +242,73 @@ button:disabled {
   margin-top: 8px;
 }
 
-/* Week controls sit on the ground: the dates first, then the buttons. */
+/* Week controls */
 #week-controls {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  column-gap: 16px;
-  margin-bottom: 10px;
+  gap: 8px;
+  margin-bottom: 12px;
 }
 
 #week-range {
-  order: -1;
   width: 100%;
-  margin: 0 0 6px;
-  font-weight: 600;
+  margin: 0;
+  font-weight: 700;
   font-variant-numeric: tabular-nums;
 }
 
 .row {
   display: flex;
-  flex-wrap: wrap;
   gap: 8px;
+}
+
+/* On a phone, previous and next are chevrons. Their words stay as the button's name. */
+@media (max-width: 1099px) {
+  #previous-week,
+  #next-week {
+    position: relative;
+    width: 44px;
+    padding: 0;
+    overflow: hidden;
+    color: transparent;
+    font-size: 1px;
+  }
+
+  #previous-week::after,
+  #next-week::after {
+    content: "";
+    position: absolute;
+    top: 15px;
+    left: 17px;
+    width: 10px;
+    height: 10px;
+    border: solid var(--ink);
+    border-width: 0 0 2.5px 2.5px;
+    transform: rotate(45deg);
+  }
+
+  #next-week::after {
+    left: 13px;
+    transform: rotate(-135deg);
+  }
+}
+
+/* New booking */
+section,
+form {
+  min-width: 0;
 }
 
 #new-section {
   max-width: 560px;
 }
 
-#new-booking h2 {
-  margin-bottom: 4px;
+#new-booking {
+  margin-bottom: 12px;
+  padding: 16px;
+  background: var(--surface);
+  border-radius: 24px;
 }
 
 #new-booking,
@@ -292,7 +331,6 @@ button:disabled {
 
 #new-booking > button {
   justify-self: start;
-  margin-top: 4px;
 }
 
 fieldset {
@@ -305,155 +343,213 @@ fieldset {
 legend {
   padding: 0;
   font-size: 0.875rem;
-  font-weight: 600;
+  font-weight: 700;
 }
 
-/* The command box. The section's name is read out but not shown: the field's label says enough. */
-#command-title {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip-path: inset(50%);
-}
-
-#command-form label {
-  margin-top: 0;
-}
-
-#command-form textarea {
-  resize: vertical;
-}
-
-.command-row,
-.command-actions {
+/* The days */
+#day-strip {
   display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin: 0;
-}
-
-#talk[aria-pressed="true"] {
-  color: var(--danger);
-  border-color: var(--danger);
-}
-
-#speech-note {
-  color: var(--muted);
-  font-size: 0.8125rem;
-  margin: 8px 0 0;
-}
-
-#command-reply {
-  white-space: pre-line;
-  margin: 0;
-}
-
-#command-reply:not(:empty) {
-  margin-top: 8px;
-}
-
-#command-proposal {
-  margin-top: 8px;
-  padding: 10px;
-  border-radius: 8px;
-  background: var(--sunken);
-}
-
-#command-proposal p:first-child {
-  margin: 0 0 8px;
-}
-
-/* The week is one list, like the family whiteboard: a free day is a single line. */
-#days {
+  justify-content: space-between;
+  gap: 4px;
   margin-bottom: 12px;
-  background: var(--surface);
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  overflow: hidden;
 }
 
-#days:empty {
+#day-strip button {
+  flex: 1;
+  min-width: 0;
+  max-width: 64px;
+  height: 60px;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  line-height: 1.2;
+}
+
+#day-strip .letter {
+  font-size: 0.75rem;
+  font-weight: 400;
+}
+
+#day-strip button.today {
+  border-color: var(--ink);
+}
+
+#day-strip button[aria-pressed=true] {
+  color: var(--ink-inverse);
+  background: var(--ink);
+}
+
+@media (max-width: 1099px) {
+  #week-range {
+    font-size: 0.875rem;
+  }
+
+  .day-button .month {
+    font-size: 1rem;
+    letter-spacing: 0;
+  }
+}
+
+/* The narrowest phones: seven 44px days need almost the whole width. */
+@media (max-width: 359px) {
+  #day-strip {
+    gap: 0;
+    margin-left: -12px;
+    margin-right: -12px;
+  }
+}
+
+.day:not(.selected) {
   display: none;
 }
 
-.day {
-  padding: 10px 12px;
+.day h2 {
+  margin-bottom: 10px;
 }
 
-.day + .day {
-  border-top: 1px solid var(--line);
-}
-
-.day.today {
-  background: var(--today);
-}
-
-.day.today h2::after {
-  content: "Today";
-  margin-left: 8px;
-  padding: 1px 8px;
-  font-size: 0.75rem;
-  color: var(--accent-ink);
-  background: var(--accent);
-  border-radius: 999px;
-}
-
-.day.free {
+.day-button {
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
-  justify-content: space-between;
-  gap: 2px 12px;
+  column-gap: 0.3em;
+  width: 100%;
+  padding: 0;
+  text-align: left;
+  font-size: 1.75rem;
+  font-weight: 800;
+  letter-spacing: -0.03em;
+  line-height: 1.1;
+  background: none;
+  border-radius: 8px;
 }
 
-.day.free h2 {
-  font-size: 0.9375rem;
-  font-weight: 400;
-  color: var(--muted);
+.day-button .short {
+  margin-right: -0.3em;  /* "Mon" and "day" are one word */
 }
 
-.day.free .bookings {
-  display: none;
+.day.today .day-button::after {
+  content: "TODAY";
+  align-self: center;
+  margin-left: 8px;
+  padding: 1px 8px;
+  font-size: 0.75rem;
+  letter-spacing: 0;
+  color: var(--ink-inverse);
+  background: var(--ink);
+  border-radius: 999px;
+}
+
+.bookings,
+#legend,
+#notice-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
 }
 
 .bookings {
-  list-style: none;
-  padding: 0;
-  margin: 0;
-}
-
-.booking {
-  padding: 10px 0 2px;
-}
-
-.booking + .booking {
-  border-top: 1px solid var(--line);
-  margin-top: 8px;
-}
-
-.booking .head {
   display: flex;
   flex-direction: column;
+  gap: 10px;
+}
+
+.empty {
   margin: 0;
-}
-
-.booking .title {
-  font-weight: 600;
-  font-size: 1.0625rem;
-}
-
-.booking .when {
-  order: -1;
-  font-size: 0.875rem;
-  font-weight: 600;
+  padding: 0 4px;
   color: var(--muted);
+}
+
+/* One colour per Member; a shared Booking is a plain card. */
+.p0 { --color: #ff8f75; }
+.p1 { --color: #8aa6ff; }
+.p2 { --color: #5fd3a4; }
+.p3 { --color: #ffc95c; }
+.p4 { --color: #e3a1f0; }
+.p5 { --color: #7fd6e8; }
+.p6 { --color: #c5d86d; }
+.p7 { --color: #f7a8c4; }
+
+.booking {
+  min-width: 0;
+  padding: 12px 16px;
+  background: var(--color, var(--surface));
+  border-radius: 24px;
+}
+
+.booking:not(.shared):not(.removed) {
+  color: var(--on-color);
+}
+
+.opener {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px 10px;
+  width: 100%;
+  min-height: 44px;
+  padding: 0;
+  text-align: left;
+  color: inherit;
+  background: none;
+  border: 0;
+  border-radius: 12px;
+}
+
+.when {
+  font-size: 0.875rem;
   font-variant-numeric: tabular-nums;
 }
 
-.booking .people {
-  margin: 2px 0 0;
-  color: var(--muted);
+.things {
+  font-size: 0.875rem;
+  text-align: right;
+}
+
+.title {
+  align-self: end;
+  font-size: 1.4375rem;
+  letter-spacing: -0.02em;
+  line-height: 1.15;
+}
+
+.dots {
+  align-self: end;
+  justify-self: end;
+  display: flex;
+  padding-left: 7px;
+}
+
+.dot {
+  width: 28px;
+  height: 28px;
+  margin-left: -7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.75rem;
+  color: var(--on-color);
+  background: var(--color, var(--line));
+  border: 2px solid var(--surface);
+  border-radius: 50%;
+}
+
+.dot.removed {
+  color: var(--ink);
+}
+
+/* A Booking's details show when it is open, or while its edit form has something typed in it. */
+.details {
+  display: none;
+}
+
+.day.selected .booking.open .details,
+.day.selected .booking:has(.edit-form:not([hidden])) .details {
+  display: block;
+}
+
+.details .people {
+  margin: 8px 0 0;
   font-size: 0.875rem;
 }
 
@@ -467,10 +563,15 @@ legend {
   margin-top: 8px;
 }
 
-.empty {
-  margin: 0;
-  color: var(--muted);
-  font-size: 0.875rem;
+.actions button {
+  color: inherit;
+  background: none;
+  border-color: currentColor;
+}
+
+.booking.shared .actions .danger,
+.booking.removed .actions .danger {
+  color: var(--danger);
 }
 
 .item-message,
@@ -488,25 +589,60 @@ legend {
   color: var(--ink);
 }
 
+/* The edit form is a plain card inside the Booking, so its colours stay readable on a coloured one. */
 .edit-form {
-  margin-top: 8px;
+  margin-top: 10px;
   padding: 4px 12px 12px;
-  border-radius: 8px;
-  background: var(--sunken);
+  color: var(--ink);
+  background: var(--ground);
+  border-radius: 18px;
+}
+
+.booking .item-message:not(:empty) {
+  padding: 6px 10px;
+  background: var(--surface);
+  border-radius: 12px;
 }
 
 .edit-form > button {
   grid-column: auto;
-  margin-top: 4px;
+  margin-top: 8px;
+}
+
+/* Colour key and notices */
+#legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  margin: 16px 0 12px;
+  font-size: 0.875rem;
+}
+
+#legend li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+#legend li::before {
+  content: "";
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--color, var(--surface));
+  border: 1px solid var(--line);
 }
 
 #notices {
-  padding: 0 12px;
+  margin-bottom: 12px;
+  padding: 0 16px;
+  background: var(--surface);
+  border-radius: 22px;
 }
 
 #notices summary {
   cursor: pointer;
-  font-weight: 600;
+  font-weight: 700;
   padding: 12px 0;
 }
 
@@ -516,12 +652,8 @@ legend {
 }
 
 #notice-list {
-  list-style: none;
-  padding: 0;
-  margin: 0;
   max-height: 260px;
   overflow-y: auto;
-  scrollbar-color: var(--field-line) transparent;
 }
 
 #notice-list li {
@@ -530,11 +662,12 @@ legend {
 }
 
 #notice-list li.unread .text {
-  font-weight: 600;
+  font-weight: 700;
 }
 
 #notice-list li button {
   margin-left: 8px;
+  border-color: var(--line);
 }
 
 .note {
@@ -542,30 +675,315 @@ legend {
   font-size: 0.8125rem;
 }
 
-/* Wider screens: the times form their own column, so a day can be read down it. */
-@media (min-width: 640px) {
-  .booking {
-    display: grid;
-    grid-template-columns: 11rem minmax(0, 1fr);
-    column-gap: 12px;
+/* The command dock stays at the bottom of the window. */
+#command-section {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  padding: 8px 0 12px;
+  background: var(--ground);
+}
+
+#command-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+#command-form label {
+  flex: 1 1 120px;
+  margin: 0;
+}
+
+#command-form textarea {
+  margin: 0;
+  height: 44px;
+  padding-top: 8px;
+  resize: none;
+  field-sizing: content;
+  max-height: 120px;
+}
+
+#toggle-new {
+  position: relative;
+  width: 44px;
+  padding: 0;
+  border-color: var(--field-line);
+}
+
+#toggle-new::before,
+#toggle-new::after {
+  content: "";
+  position: absolute;
+  top: 19px;
+  left: 12px;
+  width: 16px;
+  height: 2.5px;
+  background: var(--ink);
+}
+
+#toggle-new::after {
+  transform: rotate(90deg);
+}
+
+#talk {
+  color: var(--talk-ink);
+  background: var(--talk);
+}
+
+#talk[aria-pressed=true] {
+  color: var(--danger);
+  background: var(--surface);
+  border-color: var(--danger);
+}
+
+#command-send {
+  padding: 6px 12px;
+}
+
+#mute-replies {
+  min-height: 44px;
+  font-size: 0.8125rem;
+  font-weight: 400;
+  background: none;
+  padding: 0 8px;
+}
+
+#speech-note {
+  flex: 1 1 0;
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.8125rem;
+}
+
+#command-reply {
+  white-space: pre-line;
+  margin: 0;
+}
+
+#command-reply:not(:empty),
+#command-proposal {
+  max-width: 560px;
+  margin-bottom: 8px;
+  margin-left: auto;
+  padding: 12px 16px;
+  background: var(--surface);
+  border-radius: 22px;
+}
+
+#command-proposal p {
+  margin: 0 0 10px;
+}
+
+#command-proposal .command-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0;
+}
+
+#command-proposal .command-actions button {
+  flex: 1;
+  border-color: var(--field-line);
+}
+
+/* Wide screens: all seven days side by side, the selected one wide. */
+@media (min-width: 1100px) {
+  body {
+    padding: 24px 32px 0;
   }
 
-  .booking .head {
-    display: contents;
+  h1 {
+    font-size: 1.75rem;
   }
 
-  .booking .when {
-    grid-column: 1;
-    grid-row: 1;
-    padding-top: 3px;
+  #week-range {
+    width: auto;
+    margin-right: auto;
+    font-size: 1.5rem;
+    font-weight: 800;
+    letter-spacing: -0.02em;
   }
 
-  .booking > * ,
-  .booking .title {
-    grid-column: 2;
+  label.only-mine {
+    margin: 0;
+    order: -1;
   }
 
-  .booking .title {
-    grid-row: 1;
+  #week-range {
+    order: -2;
+  }
+
+  #day-strip {
+    display: none;
+  }
+
+  #days {
+    display: flex;
+    align-items: stretch;
+    gap: 10px;
+    min-height: 420px;
+  }
+
+  .day,
+  .day:not(.selected) {
+    display: block;
+    flex: 1 1 0;
+    min-width: 0;
+    transition: flex-grow 0.3s cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+
+  .day.selected {
+    flex-grow: 3.4;
+  }
+
+  .day-button {
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    height: 92px;
+    padding: 6px;
+    text-align: center;
+    background: var(--surface);
+    border: 3px solid transparent;
+    border-radius: 28px;
+  }
+
+  .day.today .day-button {
+    border-color: var(--ink);
+  }
+
+  .day-button .short {
+    margin: 0;
+    font-size: 0.875rem;
+    font-weight: 400;
+    letter-spacing: 0;
+  }
+
+  .day-button .num {
+    font-size: 1.5rem;
+    line-height: 1;
+  }
+
+  .day-button .rest,
+  .day-button .month {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .day-button {
+    position: relative;
+  }
+
+  .day.today .day-button::after {
+    align-self: center;
+    margin: 2px 0 0;
+  }
+
+  .day.selected .day-button {
+    flex-direction: row;
+    justify-content: flex-start;
+    align-items: center;
+    column-gap: 0.3em;
+    padding: 0 22px;
+    color: var(--ink-inverse);
+    background: var(--ink);
+    text-align: left;
+  }
+
+  .day.selected .day-button .short,
+  .day.selected .day-button .rest {
+    position: static;
+    width: auto;
+    height: auto;
+    overflow: visible;
+    clip-path: none;
+    font-size: 1.25rem;
+    font-weight: 700;
+  }
+
+  .day.selected .day-button .short {
+    margin-right: -0.525rem;  /* closes the button's gap, which is set in its own larger size */
+  }
+
+  .day.selected .day-button .num {
+    order: -1;
+    margin-right: 6px;
+    font-size: 3.25rem;
+    letter-spacing: -0.04em;
+  }
+
+  .day.selected.today .day-button::after {
+    color: var(--ink);
+    background: var(--ink-inverse);
+  }
+
+  /* A narrow day shows the start, the title and who. */
+  .day:not(.selected) .booking {
+    padding: 10px;
+    border-radius: 16px;
+  }
+
+  .day:not(.selected) .opener {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+  }
+
+  .day:not(.selected) .when {
+    font-size: 0.8125rem;
+  }
+
+  .day:not(.selected) .when .rest,
+  .day:not(.selected) .things {
+    display: none;
+  }
+
+  .day:not(.selected) .title {
+    align-self: auto;
+    font-size: 1rem;
+  }
+
+  .day:not(.selected) .dots {
+    align-self: auto;
+    justify-self: auto;
+  }
+
+  .day:not(.selected) .dot {
+    width: 22px;
+    height: 22px;
+    font-size: 0.6875rem;
+  }
+
+  #command-section {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+  }
+
+  #command-form {
+    width: 520px;
+    justify-content: flex-end;
+  }
+
+  #speech-note {
+    flex-basis: 100%;
+    text-align: right;
+  }
+
+  #command-reply:not(:empty),
+  #command-proposal {
+    width: 520px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    transition: none !important;
   }
 }
