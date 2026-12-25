@@ -40,6 +40,15 @@ def test_the_week_script_and_style_are_served_from_this_origin(tmp_path):
     assert style.headers["content-type"].startswith("text/css")
 
 
+def test_the_font_is_served_from_this_origin(tmp_path):
+    with TestClient(create_app(db_path=tmp_path / "week.db")) as client:
+        for name in ("latin", "latin-ext"):
+            reply = client.get(f"/fonts/bricolage-grotesque-{name}-wght-normal.woff2")
+            assert reply.status_code == 200
+            assert reply.headers["content-type"] == "font/woff2"
+            assert reply.content.startswith(b"wOF2")
+
+
 def test_the_week_page_has_no_inline_script_and_loads_nothing_from_outside():
     html = WEEK_HTML.read_text()
     assert not re.search(r"<script(?![^>]*\bsrc=)", html), "every script must be a file from this server"
