@@ -20,6 +20,9 @@ const state = {
   members: [],
   things: [],
   days: [],
+  selected: null,  // the date key of the enlarged day
+  picked: new Map(),  // week (its Monday) -> the day enlarged there
+  open: null,  // the id of the Booking that shows its details and buttons
   drafts: new Map(),  // booking id -> what was typed in its open edit form, kept across reloads
   newChoicesReady: false,
   proposal: null,  // the id of a command change waiting for Confirm or Cancel
@@ -125,11 +128,17 @@ function showSignIn(message) {
   abandonTalking();
   state.me = null;
   state.days = [];
+  state.selected = null;
+  state.picked.clear();
+  state.open = null;
   state.drafts.clear();
   state.newChoicesReady = false;
   $("days").replaceChildren();
+  $("day-strip").replaceChildren();
+  $("legend").replaceChildren();
   $("notice-list").replaceChildren();
   $("notices-count").textContent = "0 unread";
+  $("unread-jump").hidden = true;
   $("week-range").textContent = "";
   $("new-booking").reset();
   $("new-booking").querySelector('[data-kind="members"]').replaceChildren();
@@ -312,6 +321,11 @@ async function loadWeek() {
   state.things = await thingReply.json();
   const lists = await Promise.all(bookingReplies.map((reply) => reply.json()));
   state.days = days.map((day, index) => ({ date: day, bookings: lists[index] }));
+  const keys = days.map(dayKey);
+  if (!keys.includes(state.selected)) {
+    const today = dayKey(new Date());
+    state.selected = state.picked.get(keys[0]) || (keys.includes(today) ? today : keys[0]);
+  }
   $("week-range").textContent = `${longDate(days[0])} to ${longDate(days[6])}`;
   renderWeek();
   renderNewBookingChoices();
@@ -331,19 +345,92 @@ async function goToWeek(start, following) {
   }
 }
 
+// A Member's colour comes from their place in the Members list. A removed Member has none.
+function colorClass(name) {
+  const index = state.members.indexOf(name);
+  return index < 0 ? "removed" : `p${index % 8}`;
+}
+
+// The week: seven days in order. The selected one is wide (on a phone, it is the only one shown).
 function renderWeek() {
+  const today = dayKey(new Date());
+  const strip = [];
   const sections = state.days.map((day) => {
+    const key = dayKey(day.date);
     const section = el("section", "day");
-    section.dataset.date = dayKey(day.date);
-    section.append(el("h2", null, longDate(day.date)));
+    section.dataset.date = key;
+    if (key === today) {
+      section.classList.add("today");
+      section.setAttribute("aria-current", "date");
+    }
+
+    // The heading reads as the long date; the styles shorten it in a narrow column.
+    const name = DAY_NAMES[day.date.getDay()];
+    const head = button("", () => selectDay(key));
+    head.className = "day-button";
+    head.append(el("span", "short", name.slice(0, 3)), el("span", "rest", name.slice(3)), " ",
+      el("span", "num", String(day.date.getDate())), " ",
+      el("span", "month", `${MONTH_NAMES[day.date.getMonth()]} ${day.date.getFullYear()}`));
+    const heading = el("h2");
+    heading.append(head);
+    section.append(heading);
+
     const shown = day.bookings.filter((booking) => !state.onlyMine || booking.members.includes(state.me));
     const list = el("ul", "bookings");
-    for (const booking of shown) list.append(bookingItem(booking));
+    for (const booking of shown) list.append(bookingItem(booking, key));
     section.append(list);
     if (shown.length === 0) section.append(el("p", "empty", "Nothing booked."));
+
+    const pick = button("", () => selectDay(key));
+    pick.dataset.date = key;
+    if (key === today) pick.classList.add("today");
+    pick.setAttribute("aria-label", longDate(day.date));
+    pick.append(el("span", "letter", name.slice(0, 1)), el("span", "num", String(day.date.getDate())));
+    strip.push(pick);
     return section;
   });
   $("days").replaceChildren(...sections);
+  $("day-strip").replaceChildren(...strip);
+  renderLegend();
+  showSelection();
+}
+
+function renderLegend() {
+  const items = state.members.map((name) => el("li", colorClass(name), name));
+  items.push(el("li", "shared", "Shared"));
+  $("legend").replaceChildren(...items);
+}
+
+// Marks the enlarged day and the open Booking. Nothing is rebuilt, so what is typed in a form stays.
+function showSelection() {
+  for (const section of document.querySelectorAll("#days .day")) {
+    const selected = section.dataset.date === state.selected;
+    section.classList.toggle("selected", selected);
+    section.querySelector(".day-button").setAttribute("aria-pressed", String(selected));
+  }
+  for (const pick of document.querySelectorAll("#day-strip button")) {
+    pick.setAttribute("aria-pressed", String(pick.dataset.date === state.selected));
+  }
+  for (const item of document.querySelectorAll("#days li.booking")) {
+    const open = Number(item.dataset.id) === state.open && item.closest(".day").dataset.date === state.selected;
+    item.classList.toggle("open", open);
+    item.querySelector(".opener").setAttribute("aria-expanded", String(open));
+  }
+}
+
+function selectDay(key) {
+  state.selected = key;
+  state.picked.set(dayKey(state.days[0].date), key);
+  showSelection();
+}
+
+// A tap on a Booking enlarges its day and shows its details; a second tap closes them.
+function toggleBooking(id, key) {
+  const wasOpen = state.open === id && state.selected === key;
+  state.picked.set(dayKey(state.days[0].date), key);
+  state.selected = key;
+  state.open = wasOpen ? null : id;
+  showSelection();
 }
 
 function button(text, handler) {
@@ -353,15 +440,27 @@ function button(text, handler) {
   return node;
 }
 
-function bookingItem(booking) {
-  const item = el("li", "booking");
+function bookingItem(booking, key) {
+  // One person: their colour. Shared: a plain card, with a coloured dot for each.
+  const item = el("li", `booking ${booking.members.length === 1 ? colorClass(booking.members[0]) : "shared"}`);
   item.dataset.id = String(booking.id);
-  const head = el("p", "head");
-  head.append(el("span", "title", booking.title), " ", el("span", "when", whenText(booking)));
+  const opener = button("", () => toggleBooking(booking.id, key));
+  opener.className = "opener";
+  const when = el("span", "when");
+  const text = whenText(booking);
+  const cut = isWholeDay(booking) ? text.length : booking.time.length;
+  when.append(el("span", "from", text.slice(0, cut)), el("span", "rest", text.slice(cut)));
+  const dots = el("span", "dots");
+  dots.setAttribute("aria-hidden", "true");
+  for (const name of booking.members) dots.append(el("span", `dot ${colorClass(name)}`, name.slice(0, 1)));
+  opener.append(when, " ", el("span", "things", booking.things.join(", ")), " ", el("span", "title", booking.title),
+    " ", dots);
   const people = `With ${booking.members.join(", ")}.` +
     (booking.things.length ? ` Things: ${booking.things.join(", ")}.` : "") +
     ` Made by ${booking.made_by}.`;
-  item.append(head, el("p", "people", people));
+  const details = el("div", "details");
+  details.append(el("p", "people", people));
+  item.append(opener, details);
 
   const actions = el("div", "actions");
   const itemMessage = el("p", "item-message");
@@ -375,13 +474,14 @@ function bookingItem(booking) {
       editForm.hidden = false;
     });
     const cancel = button("Cancel booking", () => cancelBooking(booking, itemMessage, cancel));
+    cancel.className = "danger";
     actions.append(edit, cancel);
   }
   if (amMember) {
     const dropOut = button("Drop out", () => dropOutOf(booking, itemMessage, dropOut));
     actions.append(dropOut);
   }
-  item.append(actions, itemMessage, editForm);
+  details.append(actions, itemMessage, editForm);
   return item;
 }
 
@@ -525,6 +625,7 @@ async function saveEdit(booking, form) {
   }
   state.drafts.delete(booking.id);
   form.hidden = true;
+  if (changes.date) state.selected = changes.date;  // follow a moved Booking when its day is in this week
   await loadWeek();
 }
 
@@ -577,6 +678,8 @@ async function loadNotices(session = state.session) {
   const notices = await reply.json();
   const unread = notices.filter((notice) => !notice.read).length;
   $("notices-count").textContent = `${unread} unread`;
+  $("unread-jump").textContent = `${unread} new ${unread === 1 ? "notice" : "notices"}`;
+  $("unread-jump").hidden = unread === 0;
   $("notice-list").replaceChildren(...notices.map(noticeItem));
 }
 
@@ -630,6 +733,12 @@ $("sign-out").addEventListener("click", () => guard($("sign-out"), async () => {
   showSignIn("Signed out.");
 }));
 
+$("unread-jump").addEventListener("click", () => {
+  $("notices").open = true;
+  $("notices").scrollIntoView();
+  $("notices").querySelector("summary").focus({ preventScroll: true });
+});
+
 $("previous-week").addEventListener("click", () => goToWeek(addDays(state.weekStart, -7), false));
 $("next-week").addEventListener("click", () => goToWeek(addDays(state.weekStart, 7), false));
 $("this-week").addEventListener("click", () => goToWeek(mondayOf(new Date()), true));
@@ -638,6 +747,11 @@ $("toggle-new").addEventListener("click", (event) => {
   const section = $("new-section");
   section.hidden = !section.hidden;
   event.currentTarget.setAttribute("aria-expanded", String(!section.hidden));
+  if (!section.hidden) {
+    const date = $("new-booking").elements.date;
+    if (!date.value) date.value = state.selected || "";  // starts on the day being looked at
+    section.scrollIntoView({ block: "nearest" });
+  }
 });
 
 $("only-mine").addEventListener("change", (event) => {
@@ -653,6 +767,7 @@ newForm.addEventListener("submit", (event) => {
   guard(newForm.querySelector("button[type=submit]"), async () => {
     const message = newForm.querySelector(".form-message");
     message.textContent = "";
+    message.classList.remove("done");
     if ((await checkSession()) !== "ok") return;
     const wholeDay = newForm.elements.whole_day.checked;
     const body = {
@@ -677,8 +792,10 @@ newForm.addEventListener("submit", (event) => {
     setWholeDay(newForm, false);
     state.newChoicesReady = false;
     renderNewBookingChoices(true);
+    state.selected = body.date;
     await loadWeek();
-    newForm.querySelector(".form-message").textContent = `Booked '${body.title}'.`;
+    message.classList.add("done");
+    message.textContent = `Booked '${body.title}'.`;
   });
 });
 

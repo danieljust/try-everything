@@ -1234,6 +1234,15 @@ def create_app(
     def week_style() -> FileResponse:
         return FileResponse(STATIC_DIR / "week.css", media_type="text/css")
 
+    # The week view's font, served from here so the page loads nothing from outside (SIL licence in static/fonts/).
+    def font_route(name: str) -> None:
+        @app.get(f"/fonts/{name}.woff2", include_in_schema=False)
+        def font() -> FileResponse:
+            return FileResponse(STATIC_DIR / "fonts" / f"{name}.woff2", media_type="font/woff2")
+
+    for name in ("bricolage-grotesque-latin-wght-normal", "bricolage-grotesque-latin-ext-wght-normal"):
+        font_route(name)
+
     # The admin panel. Its own cookie and its own sessions: a Member's session opens none of it, and an
     # admin session signs in to no Member route.
 

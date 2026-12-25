@@ -53,6 +53,7 @@ function listItem(name, note, actions) {
     const button = document.createElement("button");
     button.type = "button";
     button.textContent = text;
+    if (text === "Remove") button.className = "danger";
     button.addEventListener("click", handler);
     item.append(button);
   }
