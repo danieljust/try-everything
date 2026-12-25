@@ -130,6 +130,7 @@ function showSignIn(message) {
   $("days").replaceChildren();
   $("notice-list").replaceChildren();
   $("notices-count").textContent = "0 unread";
+  $("unread-jump").hidden = true;
   $("week-range").textContent = "";
   $("new-booking").reset();
   $("new-booking").querySelector('[data-kind="members"]').replaceChildren();
@@ -583,6 +584,8 @@ async function loadNotices(session = state.session) {
   const notices = await reply.json();
   const unread = notices.filter((notice) => !notice.read).length;
   $("notices-count").textContent = `${unread} unread`;
+  $("unread-jump").textContent = `${unread} new ${unread === 1 ? "notice" : "notices"}`;
+  $("unread-jump").hidden = unread === 0;
   $("notice-list").replaceChildren(...notices.map(noticeItem));
 }
 
@@ -636,6 +639,12 @@ $("sign-out").addEventListener("click", () => guard($("sign-out"), async () => {
   showSignIn("Signed out.");
 }));
 
+$("unread-jump").addEventListener("click", () => {
+  $("notices").open = true;
+  $("notices").scrollIntoView();
+  $("notices").querySelector("summary").focus({ preventScroll: true });
+});
+
 $("previous-week").addEventListener("click", () => goToWeek(addDays(state.weekStart, -7), false));
 $("next-week").addEventListener("click", () => goToWeek(addDays(state.weekStart, 7), false));
 $("this-week").addEventListener("click", () => goToWeek(mondayOf(new Date()), true));
@@ -659,6 +668,7 @@ newForm.addEventListener("submit", (event) => {
   guard(newForm.querySelector("button[type=submit]"), async () => {
     const message = newForm.querySelector(".form-message");
     message.textContent = "";
+    message.classList.remove("done");
     if ((await checkSession()) !== "ok") return;
     const wholeDay = newForm.elements.whole_day.checked;
     const body = {
@@ -684,7 +694,8 @@ newForm.addEventListener("submit", (event) => {
     state.newChoicesReady = false;
     renderNewBookingChoices(true);
     await loadWeek();
-    newForm.querySelector(".form-message").textContent = `Booked '${body.title}'.`;
+    message.classList.add("done");
+    message.textContent = `Booked '${body.title}'.`;
   });
 });
 

@@ -102,6 +102,11 @@ h2 {
   margin-left: 6px;
 }
 
+#unread-jump {
+  background: var(--today);
+  border-color: var(--accent);
+}
+
 #status {
   color: var(--danger);
 }
@@ -479,7 +484,7 @@ legend {
   margin-top: 8px;
 }
 
-#new-booking .form-message {
+#new-booking .form-message.done {
   color: var(--ink);
 }
 

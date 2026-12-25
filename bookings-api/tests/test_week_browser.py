@@ -250,11 +250,14 @@ def test_every_week_view_control_works_in_the_browser(server, viewport):
 
             # Notices: one unread, from Bob's Car wash. They are collapsed until opened. Mark it read.
             expect(page.locator("#notices-count")).to_have_text("1 unread")
-            page.locator("#notices summary").click()
+            jump = page.get_by_role("button", name="1 new notice", exact=True)
+            jump.click()  # the count at the top opens the list below the week
+            expect(page.locator("#notice-list")).to_be_in_viewport()
             expect(page.locator("#notice-list")).to_contain_text("Bob booked 'Car wash'")
             page.locator("#notice-list li").filter(has_text="Bob booked 'Car wash'").get_by_role(
                 "button", name="Mark as read", exact=True).click()
             expect(page.locator("#notices-count")).to_have_text("0 unread")
+            expect(page.locator("#unread-jump")).to_be_hidden()
             expect(page.get_by_role("button", name="Mark as read", exact=True)).to_have_count(0)
 
             # Create a booking: Tuesday, 18:00 for 45 minutes, for Alice. The form opens behind its button.
@@ -267,6 +270,7 @@ def test_every_week_view_control_works_in_the_browser(server, viewport):
             form.get_by_label("Alice", exact=True).check()
             form.get_by_role("button", name="Book", exact=True).click()
             expect(form.locator(".form-message")).to_have_text("Booked 'Piano'.")
+            expect(form.locator(".form-message.done")).to_have_count(1)
             expect(day(page, "2026-12-22").locator("li.booking").filter(has_text="Piano")).to_be_visible()
             expect(day(page, "2026-12-22")).to_contain_text("18:00")
 
@@ -297,6 +301,7 @@ def test_every_week_view_control_works_in_the_browser(server, viewport):
             expect(clash).to_contain_text("car")
             expect(clash).to_contain_text("Lunch with Stefan")
             expect(clash).to_contain_text("12:00")
+            expect(form.locator(".form-message.done")).to_have_count(0)  # a refusal is not styled as a success
             expect(booking_item(page, "Drive")).to_have_count(0)
 
             # Refused by the rules, not by a clash: a duration under 15 minutes.
