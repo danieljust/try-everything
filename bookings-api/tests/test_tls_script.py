@@ -122,6 +122,11 @@ def test_the_ca_can_sign_only_servers_and_only_for_local_names_and_addresses(mad
     names = load(made / "server.crt").extensions.get_extension_for_class(x509.SubjectAlternativeName).value
     assert any(ipaddress.ip_address(LAN_IP) in network for network in networks)
     assert NAME.endswith(".local")
+    # every name on the server certificate is one the CA is allowed to sign for
+    for name in names.get_values_for_type(x509.DNSName):
+        assert name == "localhost" or name.endswith(".local")
+    for address in names.get_values_for_type(x509.IPAddress):
+        assert any(address in network for network in networks)
 
 
 def test_a_public_address_is_refused_because_the_ca_may_not_sign_for_it(tmp_path):
