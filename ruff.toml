@@ -1,0 +1,9 @@
+# The linter. Rules: pyflakes (unused and undefined names) and syntax-level errors.
+extend-exclude = [".claude"]
+
+[lint]
+select = ["E4", "E7", "E9", "F", "B006", "B008", "B904", "S307"]
+
+[lint.flake8-bugbear]
+# FastAPI reads these from the argument defaults.
+extend-immutable-calls = ["fastapi.Depends", "fastapi.Query"]

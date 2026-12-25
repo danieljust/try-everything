@@ -413,7 +413,7 @@ def test_stopping_the_microphone_on_sign_out(open_page):
 
 def test_a_page_without_https_says_so_and_asks_for_no_microphone(server, open_page):
     host = f"http://bookings.lan:{server['port']}"
-    page = open_page(base=host, browser_args=[f"--host-resolver-rules=MAP bookings.lan 127.0.0.1"])
+    page = open_page(base=host, browser_args=["--host-resolver-rules=MAP bookings.lan 127.0.0.1"])
     talk = page.locator("#talk")
     talk.click()
     playwright_sync.expect(page.locator("#command-reply")).to_contain_text("needs the secure (https) address")
