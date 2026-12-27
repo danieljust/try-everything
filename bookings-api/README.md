@@ -1,6 +1,6 @@
 # bookings-api
 
-A small REST server that stores bookings in SQLite. It creates a booking, changes it, cancels it, and lists the bookings of one day. Each booking is for one or more Members and may use Things. A web UI or an AI client (such as the voice app in `../voice-try`) calls it over HTTP. Each Member signs in with a PIN, and every booking records who made it. Members are told, in notices, when someone else books, changes, cancels or leaves a booking that includes them.
+A small REST server that stores bookings in SQLite. It creates a booking, changes it, cancels it, and lists the bookings of a range of days. Each booking is for one or more Members and may use Things. A web UI or an AI client (such as the voice app in `../voice-try`) calls it over HTTP. Each Member signs in with a PIN, and every booking records who made it. Members are told, in notices, when someone else books, changes, cancels or leaves a booking that includes them.
 
 Only this server touches the database. Clients go through the API. The bookings themselves need no model, no provider keys and no internet. Typed commands (below) are the one part that calls a model, through a local router, and they are optional.
 
@@ -43,13 +43,21 @@ It listens on `127.0.0.1:8000`, so only this machine can reach it. Interactive A
 .venv/bin/pytest
 ```
 
+The tests run in six processes at once (`pytest.ini`); add `-n 0` to run them one at a time. While working, you can run only the tests your changes can affect:
+
+```bash
+.venv/bin/python test_changed.py
+```
+
+It picks test files from the files changed since the last commit, and runs everything for a file it has no rule for, such as `main.py`. Run the whole suite before committing.
+
 Tests go through the HTTP API with a temporary database. They never touch `data/bookings.db`.
 
 `tests/test_admin_browser.py` starts the server on a free port with a temporary database, and drives the Google Chrome installed on this Mac (`chromium.launch(channel="chrome")`) through the admin panel. It is skipped, with the reason shown, if Chrome is not at `/Applications/Google Chrome.app`. It needs no browser download, so do not run `playwright install`.
 
 `tests/test_week_browser.py` does the same for the week view, at desktop width and at 390px. It clicks every button and control, fixes the browser's clock to a known week, and fails on any console or page error that is not an expected refusal. `tests/test_week_view.py` checks what the server sends for `/` and the rules the page's files follow.
 
-`tests/test_voice_browser.py` clicks Talk, Stop talking and Mute replies in Chrome, at desktop and at 390px, against a stand-in speech model and a stand-in router. Chrome's fake microphone does not answer headless, so the microphone there is a tone from the page's own audio graph, which MediaRecorder encodes as it would a microphone. `speechSynthesis` is replaced by a stub that records what would be read aloud, and with which voice. The test covers the refusals (no https, refused or missing microphone, no recorder, empty and unreadable recordings), sign-out releasing the microphone, and replies that are not read aloud without a local voice.
+`tests/test_voice_browser.py` clicks Talk, Send now, Skip reply, End voice mode and Mute replies in Chrome, at desktop and at 390px, against a stand-in speech model and a stand-in router. Chrome's fake microphone does not answer headless, so the microphone there is a tone from the page's own audio graph, which MediaRecorder encodes as it would a microphone. `speechSynthesis` is replaced by a stub that records what would be read aloud, and with which voice. The test covers the refusals (no https, refused or missing microphone, no recorder, empty and unreadable recordings), sign-out releasing the microphone, and refusals and failures being read out, a noisy room, and replies that are not read aloud without a local voice.
 
 `tests/test_speech.py` and `tests/test_transcribe.py` test the recording path: decoding, the length and size limits, one model load for all callers, that nothing is written to disk or logged, and that a recording is never sent to the router. One test transcribes words spoken by macOS `say` with the real base.en model from the cache; it is skipped when the model is not there.
 
@@ -184,13 +192,13 @@ Returns `409`:
 
 Overlaps are checked on the same day only.
 
-### `GET /bookings?date=YYYY-MM-DD`
+### `GET /bookings?dayFrom=YYYY-MM-DD&dayTo=YYYY-MM-DD`
 
 ```bash
-curl -s -b .cookies.txt "http://127.0.0.1:8000/bookings?date=2026-12-24"
+curl -s -b .cookies.txt "http://127.0.0.1:8000/bookings?dayFrom=2026-12-24&dayTo=2026-12-24"
 ```
 
-Returns `200` and a JSON list of that day's bookings, each with its `duration`, `members`, `things` and `made_by`, sorted by time. A day with no bookings returns `[]`. A missing or invalid `date` returns `422`, and no sign-in returns `401`.
+Returns `200` and a JSON list of the bookings from `dayFrom` to `dayTo`, both days included, each with its `date`, `duration`, `members`, `things` and `made_by`, sorted by date and then time. For one day, give the same date twice. A range with no bookings returns `[]`. A missing or invalid date, or a `dayTo` before `dayFrom`, returns `422`, and no sign-in returns `401`.
 
 Dates and times are plain local values: no timezone. Callers turn "next Friday" into a real date before calling.
 
@@ -279,7 +287,7 @@ Bob is no longer in the Lisbon trip, so he cannot cancel it: he gets `403`. Alic
 ```bash
 curl -s -o /dev/null -w "%{http_code}\n" -X DELETE http://127.0.0.1:8000/bookings/2 -H "Authorization: Bearer $BOB_TOKEN"
 curl -s -o /dev/null -w "%{http_code}\n" -b .cookies.txt -X DELETE http://127.0.0.1:8000/bookings/2
-curl -s -b .cookies.txt "http://127.0.0.1:8000/bookings?date=2026-12-31"
+curl -s -b .cookies.txt "http://127.0.0.1:8000/bookings?dayFrom=2026-12-31&dayTo=2026-12-31"
 ```
 
 The three lines print `403`, `204` and `[]`. Alice, as maker, was told when Bob dropped out. Bob, who had left, was not told that she cancelled:
@@ -329,7 +337,7 @@ The family's web page. With the server running, open http://127.0.0.1:8000/ in a
 - **Sign in** with your Member name and PIN (for local development, `Alice` or `Bob` with `1234`). The browser stays signed in after a reload, until you press **Sign out**. If your session ends, the sign-in form comes back with a message. If another tab signs in as someone else, this page switches to that Member when you come back to it.
 - **The week** opens on the current Monday to Sunday, worked out from this computer's date, and is the first thing on the page. **Previous week**, **This week** and **Next week** move through the weeks. **This week** keeps following the calendar, so a page left open on the current week moves on by itself. Each day lists everyone's Bookings. Tick **Only mine** to show just the Bookings you are in. The page refreshes when you come back to it.
 - **New booking** opens the form behind its button. It takes a date, a time, a duration in minutes (an empty box means 30), a title, the Members and the Things. Tick **Whole day** for a booking from 00:00 that lasts 1440 minutes (it shows as "All day"); untick it and the time and duration come back as they were. A clash is shown next to the form and names who or what is busy and in which Booking. A refused value, such as a duration under 15, is shown the same way.
-- **Ask the agent** takes a typed command (see Typed commands). It shows the reply, and for a create, move or cancel it shows what was understood with **Confirm** and **Cancel**. Nothing changes until Confirm.
+- **Ask the agent** takes a typed command (see Typed commands). **Enter** or **Send** sends it (**Shift+Enter** starts a new line) and empties the box; the text comes back only if it could not be sent. It shows the reply, and for a create, move or cancel it shows what was understood with **Confirm** and **Cancel**. Nothing changes until Confirm.
 - **Notices** are collapsed under their unread count. Open them to see the list (it scrolls), and **Mark as read** clears one.
 - **Edit** opens a form under a Booking, with its own values. Only changed fields are sent. A Member or Thing that has since been removed from the family stays shown, disabled. If a change to the Members or Things would take a removed one off the Booking, the page says so and asks you to save again to confirm.
 - **Cancel booking** asks first, and removes the Booking for everyone. **Drop out** leaves a Booking you are in, and the rest of its Members keep it. Edit and Cancel show for the Members of a Booking and the Member who made it. Drop out shows only for Members of it.
@@ -337,8 +345,8 @@ The family's web page. With the server running, open http://127.0.0.1:8000/ in a
 
 The server still listens on `127.0.0.1`, so only this machine can open the page. To use it from a phone on home Wi-Fi, see **Phones on home Wi-Fi** below.
 
-- **Talk** records a command by voice. Tap it to start and tap **Stop talking** to finish. The laptop turns the recording into text, and the text goes into the box. Nothing is sent yet: read it, correct it if needed, and tap **Send**. The command then goes through the same flow as a typed one, so **Confirm** is still asked for. A recording stops by itself after 60 seconds, and a recording is thrown away if the page is hidden or left. If there is no microphone, the browser has refused it, or the page is not https, the reply says so and nothing is sent.
-- **Mute replies** turns off reading aloud. Replies to a spoken command are read aloud with a voice on this device, and shown either way. With no voice on this device, replies are shown only, and the page says so. Typed commands are never read aloud.
+- **Talk** (the microphone button) starts voice mode, which lasts until you tap **End voice mode**. While it records, live bars that move with your voice take the place of the box and **Send** (with reduced motion on, the bars stand still and light up instead), and a line says whether it is listening, working or replying. Nothing waits for **Send**: once you have been quiet for 2 seconds, when you tap **Send now**, or after 60 seconds, what you said is turned into text on the laptop and sent. Every reply is read out, refusals and failures too, and then it listens again; tap **Skip reply** to cut the reading short. When a proposal is waiting, say **yes** or **confirm** to make it, **no** or **cancel** to discard it, or say what to change ("make it 2 pm") to get a new proposal. Only those exact words confirm: silence, noise and unclear phrases change nothing. **Confirm** and **Cancel** still work. Voice mode also ends by itself after 30 seconds with nothing said, or after three recordings in a row that could not be turned into text, and a recording is thrown away if you end voice mode or the page is hidden or left. If there is no microphone, the browser has refused it, or the page is not https, the reply says so and nothing is sent.
+- **Mute replies** turns off reading aloud. On a phone it appears in voice mode, and the bar holds one round button: the microphone, which becomes **Send** once something is typed. Replies in voice mode are read aloud with a voice on this device (a downloaded Enhanced or Premium one is used first), and shown either way. If the Kokoro files are on the laptop (`../voice-try/README.md`, about 354 MB) and `kokoro-onnx` is installed, the laptop speaks the replies instead, in a more natural voice; neither the text nor the sound is kept or leaves the home network, and the device voice stands in if it fails. With neither, replies are shown only, and the page says so. Typed commands are never read aloud.
 
 ## Typed commands
 
@@ -347,10 +355,12 @@ A Member types a command in plain English, in the week view's **Ask the agent** 
 - **Look-ups** (what is on a day) are answered at once.
 - **Create, move and cancel** come back as a proposal: the understood change, with an id. **Confirm** makes it and **Cancel** discards it. A proposal belongs to the Member who asked for it, works once, and expires after 5 minutes. A move shows each change as it was and as it will be (`members Alice -> Alice, Bob`). Moves add or remove Members and Things, and a move that changes nothing, ends after midnight, adds someone already in, removes someone not in, or leaves no Member is refused before a proposal is made. A proposal remembers the Booking as it was; if it has changed when Confirm is pressed, nothing is done. Confirming runs the same code as the booking routes, so permissions and clashes are checked again, and a refusal names who or what is busy.
 - A create that names no Member books for the Member typing, who is also included when the command says 'with' someone. The model sees only a placeholder for that Member, never their name.
-- If several Bookings match, the agent asks which one, with their times.
+- A person who is not a Member ("lunch with Trevor") is a guest: the create keeps them out of the Members and names them in the title (**Lunch with Trevor**). It is booked for the Member typing unless other Members are named. They are not added to the Member list.
+- Something that is not on the list of Things (a newspaper) does not stop a new Booking: it is left out of the Things and named in the title. A move that adds or removes an unlisted thing is still refused.\n- If several Bookings match, the agent asks which one, with their times.
 - The model is shown only the masked command, and it answers with one tool call (create, move, cancel, list, or cannot help). The backend finds the Booking, checks it, and writes every reply. Booking data, listings and results are never sent to the model.
+- A correction is `POST /commands` with `{"text": ..., "proposal": id}`. The model is sent the words that asked for the proposal, then the correction; no booking data. A new proposal replaces the old one, and anything else leaves it waiting.
 - The routes are `POST /commands` with `{"text": ...}`, which answers with either `answer` or `proposal` (`id` and `understood`), then `POST /commands/{id}/confirm` and `POST /commands/{id}/cancel`. All need a signed-in Member.
-- Each command makes one request to the router. A router that is down, a model answer that cannot be read, an unknown name or a command over 500 characters is refused with a clear message, and nothing changes.
+- Each command makes one request to the router. A router that is down, a model answer that cannot be read, an unknown name (other than a guest or an unlisted thing in a new booking) or a command over 500 characters is refused with a clear message, and nothing changes.
 
 **The router.** The model is reached through the FreeLLMAPI router that the voice app uses (`../voice-try/README.md`). Start FreeLLMAPI, then set `FREELLMAPI_API_KEY` to its unified key. `ROUTER_URL` defaults to `http://127.0.0.1:3001/v1/chat/completions` and `COMMAND_MODEL` to `auto:voice`, the same chain the voice app uses. The model also gets today's date and weekday, so it can work out "Friday".
 
@@ -363,6 +373,28 @@ A Member types a command in plain English, in the week view's **Ask the agent** 
 **Settings.** The backend reads `bookings-api/.env` when it starts, if the file is there, and the real environment wins over it. `BOOKINGS_ENV_FILE` points it at another file. Proposals are kept in memory, so a restart drops them, and nothing is changed by a dropped proposal.
 
 ## Phones on home Wi-Fi
+
+### Start or restart, once set up
+
+From this folder. The router must be running for voice and typed commands (see [Typed commands](#typed-commands)).
+
+```bash
+./start_lan.sh
+```
+
+To restart, for example after the code changes, press Ctrl-C in the server's Terminal window and run it again. If you cannot find that window, this stops whatever is listening on port 8443 and starts the server:
+
+```bash
+kill $(lsof -ti tcp:8443 -sTCP:LISTEN) 2>/dev/null; sleep 2; ./start_lan.sh
+```
+
+Then reload the page on the phone. If `start_lan.sh` says the address is no longer on this computer (the Wi-Fi address changed), make a new certificate for the current one, then start:
+
+```bash
+./make_certificate.sh "$(ipconfig getifaddr en0)" "$(scutil --get LocalHostName).local" && ./start_lan.sh
+```
+
+The first time, follow the steps below.
 
 Phones reach the server over https on the home Wi-Fi, with a certificate this laptop makes for itself. Browsers allow the microphone only on https pages, so Talk needs this set-up. Nothing goes to the internet: the certificate authority (CA) is made and kept on this laptop.
 

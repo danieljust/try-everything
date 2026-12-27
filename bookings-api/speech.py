@@ -1,11 +1,16 @@
-"""Speech to text on this laptop, with faster-whisper's base.en model from the local Hugging Face cache.
+"""Speech on this laptop: to text with faster-whisper's base.en model from the local Hugging Face cache, and back
+with Kokoro (see Speaker at the end).
 
 A recording is decoded in memory. Its length is checked before the model runs, and it is never written to disk,
 logged or sent anywhere. The model is loaded once, on first use, and one recording is transcribed at a time.
 """
 
+import importlib.util
 import io
+import os
 import threading
+import wave
+from pathlib import Path
 
 MODEL_NAME = "base.en"  # the same model as voice-try/voice.py
 SAMPLE_RATE = 16_000  # what Whisper expects
@@ -123,3 +128,60 @@ class Transcriber:
             segments, _ = self._model.transcribe(audio, vad_filter=True, language="en")
             text = " ".join(segment.text for segment in segments)
         return " ".join(text.split())
+
+
+# Text to speech: Kokoro, on this laptop, with the model files voice-try/README.md says to download. Nothing is sent
+# anywhere and nothing is written to disk or logged. Without the files or the package, the phone uses its own voice.
+
+VOICE = "af_heart"  # the same voice as voice-try/voice.py
+MAX_SPOKEN_CHARACTERS = 1500  # a longer reply is read by the phone's own voice
+
+
+def kokoro_folder() -> Path:
+    return Path(os.environ.get("KOKORO_DIR") or Path(__file__).parent.parent / "voice-try" / "models")
+
+
+class Speaker:
+    """Called with text, returns it spoken as a WAV file. Thread-safe; the model is loaded on the first call and
+    one reply is made at a time."""
+
+    def __init__(self, model_factory=None):
+        self._factory = model_factory
+        self._lock = threading.Lock()
+        self._model = None
+
+    def available(self) -> bool:
+        if self._factory:
+            return True
+        folder = kokoro_folder()
+        return (importlib.util.find_spec("kokoro_onnx") is not None
+                and (folder / "kokoro-v1.0.onnx").is_file() and (folder / "voices-v1.0.bin").is_file())
+
+    def _load(self):
+        if self._factory:
+            return self._factory()
+        from kokoro_onnx import Kokoro
+
+        folder = kokoro_folder()
+        return Kokoro(str(folder / "kokoro-v1.0.onnx"), str(folder / "voices-v1.0.bin"))
+
+    def __call__(self, text: str) -> bytes:
+        import numpy as np
+
+        unavailable = SpeechUnavailable("The laptop's voice is not set up.")
+        if not self.available():
+            raise unavailable
+        with self._lock:
+            try:
+                if self._model is None:
+                    self._model = self._load()
+                samples, rate = self._model.create(text, voice=VOICE, lang="en-us")
+            except Exception:  # the error text could hold the reply, so none of it is kept
+                raise unavailable from None
+        output = io.BytesIO()
+        with wave.open(output, "wb") as sound:
+            sound.setnchannels(1)
+            sound.setsampwidth(2)
+            sound.setframerate(rate)
+            sound.writeframes((np.clip(samples, -1, 1) * 32767).astype(np.int16).tobytes())
+        return output.getvalue()

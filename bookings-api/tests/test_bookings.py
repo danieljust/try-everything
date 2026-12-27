@@ -35,7 +35,7 @@ def test_creating_a_booking_returns_it_with_an_id(client):
 def test_listing_a_day_returns_its_bookings(client):
     client.post("/bookings", json=LUNCH)
 
-    response = client.get("/bookings", params={"date": "2026-12-24"})
+    response = client.get("/bookings", params={"dayFrom": "2026-12-24", "dayTo": "2026-12-24"})
 
     assert response.status_code == 200
     assert response.json() == [{"id": 1, **LUNCH_RECORD}]
@@ -45,7 +45,7 @@ def test_a_day_is_sorted_by_time(client):
     for time, title in [("15:00", "Dentist"), ("09:00", "Standup"), ("09:30", "Coffee")]:
         client.post("/bookings", json={"date": "2026-12-24", "time": time, "title": title, "members": ["Alice"]})
 
-    response = client.get("/bookings", params={"date": "2026-12-24"})
+    response = client.get("/bookings", params={"dayFrom": "2026-12-24", "dayTo": "2026-12-24"})
 
     assert [(b["time"], b["title"]) for b in response.json()] == [
         ("09:00", "Standup"),
@@ -55,7 +55,7 @@ def test_a_day_is_sorted_by_time(client):
 
 
 def test_a_day_with_no_bookings_is_an_empty_list(client):
-    response = client.get("/bookings", params={"date": "2026-12-25"})
+    response = client.get("/bookings", params={"dayFrom": "2026-12-25", "dayTo": "2026-12-25"})
 
     assert response.status_code == 200
     assert response.json() == []
@@ -65,7 +65,7 @@ def test_bookings_on_other_days_are_not_listed(client):
     client.post("/bookings", json=LUNCH)
     client.post("/bookings", json={**LUNCH, "date": "2026-12-25", "title": "Boxing day"})
 
-    response = client.get("/bookings", params={"date": "2026-12-24"})
+    response = client.get("/bookings", params={"dayFrom": "2026-12-24", "dayTo": "2026-12-24"})
 
     assert [b["title"] for b in response.json()] == ["Lunch with Stefan"]
 
@@ -89,7 +89,7 @@ def test_two_bookings_at_the_same_date_and_time_clash(client):
         "made_by": "Alice",
     }
     assert second.json()["busy"] == ["Alice"]
-    assert len(client.get("/bookings", params={"date": "2026-12-24"}).json()) == 1
+    assert len(client.get("/bookings", params={"dayFrom": "2026-12-24", "dayTo": "2026-12-24"}).json()) == 1
 
 
 @pytest.mark.parametrize(
@@ -130,9 +130,24 @@ def test_a_title_of_exactly_200_characters_is_accepted(client):
     assert client.post("/bookings", json={**LUNCH, "title": "x" * 200}).status_code == 201
 
 
-@pytest.mark.parametrize("params", [{}, {"date": "2026-02-30"}, {"date": "soon"}])
+@pytest.mark.parametrize("params", [
+    {}, {"date": "2026-12-24"}, {"dayFrom": "2026-12-24"}, {"dayTo": "2026-12-24"},
+    {"dayFrom": "2026-02-30", "dayTo": "2026-03-01"}, {"dayFrom": "soon", "dayTo": "soon"},
+    {"dayFrom": "2026-12-25", "dayTo": "2026-12-24"},
+])
 def test_listing_needs_a_valid_date(client, params):
     assert client.get("/bookings", params=params).status_code == 422
+
+
+def test_a_range_lists_both_ends_in_date_then_time_order(client):
+    for date, time in [("2026-12-27", "09:00"), ("2026-12-26", "15:00"), ("2026-12-24", "12:00"),
+                       ("2026-12-26", "08:00"), ("2026-12-23", "09:00"), ("2026-12-28", "09:00")]:
+        client.post("/bookings", json=booking(time, 30, date=date))
+
+    listed = client.get("/bookings", params={"dayFrom": "2026-12-24", "dayTo": "2026-12-27"}).json()
+
+    assert [(item["date"], item["time"]) for item in listed] == [
+        ("2026-12-24", "12:00"), ("2026-12-26", "08:00"), ("2026-12-26", "15:00"), ("2026-12-27", "09:00")]
 
 
 def allow_origin(response):
@@ -140,7 +155,7 @@ def allow_origin(response):
 
 
 def test_the_default_dev_server_origin_is_allowed(client):
-    simple = client.get("/bookings", params={"date": "2026-12-24"}, headers={"Origin": DEV_SERVER})
+    simple = client.get("/bookings", params={"dayFrom": "2026-12-24", "dayTo": "2026-12-24"}, headers={"Origin": DEV_SERVER})
     preflight = client.options("/bookings", headers={"Origin": DEV_SERVER, **PREFLIGHT})
 
     assert allow_origin(simple) == DEV_SERVER
@@ -148,7 +163,7 @@ def test_the_default_dev_server_origin_is_allowed(client):
 
 
 def test_other_origins_get_no_cors_headers(client):
-    simple = client.get("/bookings", params={"date": "2026-12-24"}, headers={"Origin": STRANGER})
+    simple = client.get("/bookings", params={"dayFrom": "2026-12-24", "dayTo": "2026-12-24"}, headers={"Origin": STRANGER})
     preflight = client.options("/bookings", headers={"Origin": STRANGER, **PREFLIGHT})
 
     assert allow_origin(simple) is None
@@ -158,7 +173,7 @@ def test_other_origins_get_no_cors_headers(client):
 def test_cors_origins_setting_replaces_the_default(tmp_path, monkeypatch):
     monkeypatch.setenv("CORS_ORIGINS", "http://localhost:3000, https://app.example")
     with TestClient(create_app(db_path=tmp_path / "b.db")) as client:
-        params = {"date": "2026-12-24"}
+        params = {"dayFrom": "2026-12-24", "dayTo": "2026-12-24"}
         for origin in ["http://localhost:3000", "https://app.example"]:
             assert allow_origin(client.get("/bookings", params=params, headers={"Origin": origin})) == origin
         assert allow_origin(client.get("/bookings", params=params, headers={"Origin": DEV_SERVER})) is None
@@ -175,7 +190,7 @@ def test_the_bookings_db_setting_picks_the_file_and_bookings_survive_a_restart(t
 
     with TestClient(create_app()) as restarted:
         sign_in(restarted)
-        listed = restarted.get("/bookings", params={"date": "2026-12-24"}).json()
+        listed = restarted.get("/bookings", params={"dayFrom": "2026-12-24", "dayTo": "2026-12-24"}).json()
     assert [b["title"] for b in listed] == ["Lunch with Stefan"]
 
 
@@ -230,7 +245,7 @@ def test_a_duration_given_in_minutes_is_kept_and_listed(client):
 
     assert response.status_code == 201
     assert response.json()["duration"] == 90
-    listed = client.get("/bookings", params={"date": "2026-12-24"}).json()
+    listed = client.get("/bookings", params={"dayFrom": "2026-12-24", "dayTo": "2026-12-24"}).json()
     assert listed == [{"id": 1, **LUNCH_RECORD, "duration": 90}]
 
 
@@ -262,7 +277,7 @@ def test_a_booking_that_runs_past_midnight_is_rejected_with_a_reason(client):
 
     assert response.status_code == 422
     assert "midnight" in str(response.json()["detail"]).lower()
-    assert client.get("/bookings", params={"date": "2026-12-24"}).json() == []
+    assert client.get("/bookings", params={"dayFrom": "2026-12-24", "dayTo": "2026-12-24"}).json() == []
 
 
 def test_a_booking_that_ends_exactly_at_midnight_is_accepted(client):
@@ -328,7 +343,7 @@ def test_a_clashing_booking_is_not_stored(client):
 
     client.post("/bookings", json=booking("10:29", 30, "Review"))
 
-    listed = client.get("/bookings", params={"date": "2026-12-24"}).json()
+    listed = client.get("/bookings", params={"dayFrom": "2026-12-24", "dayTo": "2026-12-24"}).json()
     assert [b["title"] for b in listed] == ["Standup"]
 
 
@@ -407,7 +422,7 @@ def test_a_thing_without_a_member_is_rejected(client):
     response = client.post("/bookings", json={**body, "things": ["car"]})
 
     assert response.status_code == 422
-    assert client.get("/bookings", params={"date": "2026-12-24"}).json() == []
+    assert client.get("/bookings", params={"dayFrom": "2026-12-24", "dayTo": "2026-12-24"}).json() == []
 
 
 @pytest.mark.parametrize(
@@ -449,7 +464,7 @@ def test_an_unknown_member_or_thing_is_rejected_and_nothing_is_stored(client, fi
 
     assert response.status_code == 422
     assert field in str(response.json()["detail"])
-    assert client.get("/bookings", params={"date": "2026-12-24"}).json() == []
+    assert client.get("/bookings", params={"dayFrom": "2026-12-24", "dayTo": "2026-12-24"}).json() == []
 
 
 def test_different_members_can_be_busy_at_the_same_time(client):
@@ -510,7 +525,7 @@ def test_listing_a_day_returns_the_members_and_things_of_each_booking(client):
     client.post("/bookings", json=booking("09:00", 30, "Standup", members=["Alice"]))
     client.post("/bookings", json=booking("12:00", 60, "Drive", members=["Alice", "Bob"], things=["car"]))
 
-    listed = client.get("/bookings", params={"date": "2026-12-24"}).json()
+    listed = client.get("/bookings", params={"dayFrom": "2026-12-24", "dayTo": "2026-12-24"}).json()
 
     assert [(b["title"], b["members"], b["things"]) for b in listed] == [
         ("Standup", ["Alice"], []),
@@ -603,7 +618,7 @@ def test_who_made_a_booking_is_listed_and_given_in_a_clash(tmp_path, sign_in):
         client.post("/bookings", json=booking("12:00", 60, "Bob's walk", members=["Bob"]))
         sign_in(client, member="Alice")
         clash = client.post("/bookings", json=booking("12:30", 30, "Alice's drop-in", members=["Bob"]))
-        listed = client.get("/bookings", params={"date": "2026-12-24"}).json()
+        listed = client.get("/bookings", params={"dayFrom": "2026-12-24", "dayTo": "2026-12-24"}).json()
 
     assert clash.status_code == 409
     assert clash.json()["clashing_booking"]["made_by"] == "Bob"
@@ -618,6 +633,6 @@ def test_who_made_a_booking_survives_a_restart(tmp_path, sign_in):
 
     with TestClient(create_app(db_path=db)) as restarted:
         sign_in(restarted, member="Alice")
-        listed = restarted.get("/bookings", params={"date": "2026-12-24"}).json()
+        listed = restarted.get("/bookings", params={"dayFrom": "2026-12-24", "dayTo": "2026-12-24"}).json()
 
     assert [(b["made_by"], b["members"]) for b in listed] == [("Bob", ["Alice"])]

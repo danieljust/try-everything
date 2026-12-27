@@ -120,8 +120,13 @@ def system_prompt(today: datetime.date, me: str = "") -> str:
         f"Today is {today.strftime('%A')} {today.isoformat()}; work out dates such as 'Friday' from it. "
         "Names that appear as placeholders like <MEMBER...> stand for people: copy the placeholder exactly "
         "and never invent a name. "
+        "A <PERSON...> placeholder, or any other name that is not a <MEMBER...> one, is a guest from outside the "
+        "family: never put a guest in members, name them in the title instead, such as 'Lunch with <PERSON...>'. "
         f"{who}"
-        "Titles and Thing names (such as the car or the PS5) are given as written. "
+        "Titles and Thing names are given as written. Things are only what the family shares, such as the car or "
+        "the PS5: anything else, such as a newspaper, belongs in the title, such as 'Reading newspaper'. "
+        "A line starting 'Correction:' changes the request above it, and later lines win: answer with one tool call "
+        "for the whole corrected request, or for the correction alone if it asks for something else. "
         "Use cannot_help when the command is not about Bookings."
     )
 
@@ -300,7 +305,12 @@ def _mask(text: str, members: list[tuple], things: list[str], me: tuple | None) 
     nonce = secrets.token_hex(3)  # the placeholders carry it; what gets masked does not depend on it
     spans = [Span(start, end, "MEMBER", (key, name)) for start, end, key, name in match_members(text, members)]
     spans += [Span(start, end, kind) for start, end, kind in phone_spans(text)]
-    spans += [Span(found.start, found.end, found.entity_type) for found in analyze(text, ENTITIES)]
+    # A line at a time, so that a name found at the end of one (a request) never runs into the next (a correction).
+    offset = 0
+    for line in text.split("\n"):
+        spans += [Span(offset + found.start, offset + found.end, found.entity_type)
+                  for found in analyze(line, ENTITIES)]
+        offset += len(line) + 1
     thing_keys = {fold(thing)[0] for thing in things} - {""}
     spans = [span for span in spans
              if span.kind == "MEMBER" or fold(text[span.start:span.end])[0] not in thing_keys]
@@ -383,6 +393,14 @@ def same_words(first: str, second: str) -> bool:
     def norm(text: str) -> str:
         return unicodedata.normalize("NFKC", text).casefold().strip()
     return norm(first) == norm(second)
+
+
+def has_words(text: str, words: str) -> bool:
+    """The words appear whole in the text, in any case and form."""
+    def norm(value: str) -> str:
+        return unicodedata.normalize("NFKC", value).casefold().strip()
+    wanted = norm(words)
+    return bool(wanted) and re.search(rf"(?<!\w){re.escape(wanted)}(?!\w)", norm(text)) is not None
 
 
 def clock_minutes(value) -> int | None:

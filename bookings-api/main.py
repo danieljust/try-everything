@@ -8,6 +8,7 @@ import hmac
 import json
 import math
 import os
+import re
 import secrets
 import sqlite3
 import threading
@@ -311,11 +312,16 @@ class CommandIn(BaseModel):
         StringConstraints(strip_whitespace=True, min_length=1, max_length=commands.COMMAND_LIMIT),
         AfterValidator(visible_text),
     ]
+    proposal: str | None = Field(None, max_length=100, description="A waiting proposal that this text corrects")
 
 
 class ProposalView(BaseModel):
     id: str
     understood: str
+
+
+class SpeechIn(BaseModel):
+    text: str = Field(min_length=1, max_length=speech.MAX_SPOKEN_CHARACTERS)
 
 
 class CommandAnswer(BaseModel):
@@ -335,6 +341,7 @@ class Proposal:
     action: str  # "create", "move" or "cancel"
     payload: dict  # for a move or a cancel, the Booking's snapshot as it was when proposed
     understood: str
+    typed: str  # the words that asked for it, corrections included
     expires: float
 
 
@@ -387,6 +394,7 @@ def create_app(
     router: Callable[[dict], dict] | None = None,
     tracer=None,
     transcriber=None,
+    speaker=None,
 ) -> FastAPI:
     """The app. ``router`` and ``tracer`` default to the real model router and Langfuse, set from the environment;
     ``transcriber`` defaults to the laptop's speech model. Tests pass stand-ins. Without a tracer (no Langfuse keys),
@@ -399,6 +407,8 @@ def create_app(
     tracer = tracer if tracer is not None else commands.tracer_from_env()
     transcribe = transcriber if transcriber is not None else speech.Transcriber()
     admission = speech.Admission(limit=2)
+    speaker = speaker if speaker is not None else speech.Speaker()
+    speaking = speech.Admission(limit=2)
     tls_folder = Path(os.environ.get("BOOKINGS_TLS_FOLDER") or TLS_DIR)
     proposals: dict[str, Proposal] = {}  # in memory: a restart drops the proposals, so nothing is changed by them
     proposals_lock = threading.Lock()
@@ -678,13 +688,19 @@ def create_app(
         )
 
     @app.get("/bookings", responses={401: {"description": "Not signed in."}})
-    def list_bookings(date: Annotated[Date, Query()], _: Member = Depends(signed_in)) -> list[Booking]:
+    def list_bookings(
+        day_from: Annotated[Date, Query(alias="dayFrom")], day_to: Annotated[Date, Query(alias="dayTo")],
+        _: Member = Depends(signed_in),
+    ) -> list[Booking]:
+        """The Bookings from dayFrom to dayTo, both included, in order of date and time."""
+        if day_to < day_from:
+            raise HTTPException(422, "dayTo must not be before dayFrom")
         with connect() as db:
             db.execute("BEGIN")  # one snapshot: the rows and their members and things are read together
             rows = db.execute(
                 "SELECT b.id, b.date, b.time, b.title, b.duration, m.name AS made_by FROM bookings b "
-                "JOIN members m ON m.id = b.made_by_id WHERE b.date = ? ORDER BY b.time, b.id",
-                (date,),
+                "JOIN members m ON m.id = b.made_by_id WHERE b.date BETWEEN ? AND ? ORDER BY b.date, b.time, b.id",
+                (day_from, day_to),
             ).fetchall()
             bookings = []
             for row in rows:
@@ -867,14 +883,14 @@ def create_app(
     # Typed commands. The model only picks a tool (commands.py). The backend writes every reply, finds the booking
     # itself, and changes Bookings only through the same code as the routes above, and only after the Member's OK.
 
-    def remember(member: Member, action: str, payload: dict, understood: str) -> CommandAnswer:
+    def remember(member: Member, action: str, payload: dict, understood: str, typed: str) -> CommandAnswer:
         proposal_id = secrets.token_urlsafe(16)
         now = clock()
         with proposals_lock:
             for key in [key for key, held in proposals.items() if now >= held.expires]:
                 del proposals[key]
             proposals[proposal_id] = Proposal(
-                member_id=member.id, action=action, payload=payload, understood=understood,
+                member_id=member.id, action=action, payload=payload, understood=understood, typed=typed,
                 expires=now + commands.PROPOSAL_SECONDS,
             )
         return CommandAnswer(proposal=ProposalView(id=proposal_id, understood=understood))
@@ -888,6 +904,14 @@ def create_app(
             del proposals[proposal_id]
         if clock() >= held.expires:
             raise HTTPException(status_code=404, detail="That proposal has expired. Ask again.")
+        return held
+
+    def waiting_proposal(proposal_id: str, member: Member) -> Proposal:
+        """The Member's own proposal, left where it is. Anything else is a 404."""
+        with proposals_lock:
+            held = proposals.get(proposal_id)
+        if held is None or held.member_id != member.id or clock() >= held.expires:
+            raise HTTPException(status_code=404, detail="That proposal is no longer waiting. Say it all again.")
         return held
 
     def unavailable(message: str) -> JSONResponse:
@@ -939,7 +963,7 @@ def create_app(
         if at is not None and commands.clock_minutes(at) is None:
             raise commands.Unclear(commands.refusal_text("That is not a time"))
         same = [
-            booking for booking in list_bookings(day, member)
+            booking for booking in list_bookings(day, day, member)
             if commands.same_words(booking.title, title)
             and (at is None or commands.clock_minutes(booking.time) == commands.clock_minutes(at))
         ]
@@ -1060,14 +1084,57 @@ def create_app(
             raise commands.Unclear(problems(error)) from None
         return changes, lines
 
-    def handle_command(member: Member, name: str, arguments: dict, masked: commands.Masked) -> CommandAnswer:
+    def with_guests_in_title(arguments: dict, typed: str) -> dict:
+        """A person who is not a Member is a guest: taken out of the members and named in the title instead.
+
+        Only a name the command itself holds counts. Any other unknown name stays, and is refused.
+        """
+        members, title = arguments.get("members"), arguments.get("title")
+        if not isinstance(members, list) or not isinstance(title, str):
+            return arguments
+        with connect() as db:
+            guests = [name for name in members if isinstance(name, str) and commands.has_words(typed, name)
+                      and lookup(db, MEMBERS, [name])[1] is not None]
+        if not guests:
+            return arguments
+        unnamed = list(dict.fromkeys(name for name in guests if not commands.has_words(title, name)))
+        if unnamed:
+            title = f"{title.strip()} with {' and '.join(unnamed)}"
+        return {**arguments, "title": title, "members": [name for name in members if name not in guests]}
+
+    def with_unlisted_things_in_title(arguments: dict, typed: str) -> dict:
+        """Something that is not on the list of Things, such as a newspaper, does not stop a new Booking: it is taken
+        out of the Things, and the title names it. A thing the command itself does not hold is only taken out.
+        """
+        things, title = arguments.get("things"), arguments.get("title")
+        if not isinstance(things, list) or not isinstance(title, str):
+            return arguments
+        with connect() as db:
+            unlisted = [name for name in things
+                        if isinstance(name, str) and name.strip() and lookup(db, THINGS, [name])[1] is not None]
+        if not unlisted:
+            return arguments
+        unnamed = []
+        for name in unlisted:
+            # The whole word typed, so that "paper" taken from "newspaper" is named as "newspaper".
+            found = re.search(rf"\w*{re.escape(name.strip())}\w*", typed, re.IGNORECASE)
+            if found and found[0].casefold() not in title.casefold():
+                unnamed.append(found[0])
+        if unnamed:
+            title = f"{title.strip()} with {' and '.join(dict.fromkeys(unnamed))}"
+        return {**arguments, "title": title, "things": [name for name in things if name not in unlisted]}
+
+    def handle_command(member: Member, name: str, arguments: dict, masked: commands.Masked,
+                       typed: str) -> CommandAnswer:
         arguments = commands.canonical_times(commands.restore_arguments(arguments, masked))  # real words go back here
         if name == "cannot_help":
             return CommandAnswer(answer=commands.CANNOT_HELP_TEXT, refused=True)
         if name == "list_bookings":
             day = day_of(arguments.get("date"))
-            return CommandAnswer(answer=commands.list_text(day, list_bookings(day, member)))
+            return CommandAnswer(answer=commands.list_text(day, list_bookings(day, day, member)))
         if name == "create_booking":
+            arguments = with_guests_in_title(arguments, typed)
+            arguments = with_unlisted_things_in_title(arguments, typed)
             if not arguments.get("members"):  # nobody named: the Member typing books it for themselves
                 arguments = {**arguments, "members": [member.name]}
             try:
@@ -1084,7 +1151,7 @@ def create_app(
             details = booking.model_dump()
             details["members"] = list(member_ids.values())  # the names as stored, whatever case was typed
             details["things"] = list(thing_ids.values())
-            return remember(member, "create", details, commands.understood_create(details))
+            return remember(member, "create", details, commands.understood_create(details), typed)
         if name == "move_booking":
             current = target_booking(member, arguments, "current_date", "current_title", "current_time")
             changes, lines = plan_move(current, arguments)
@@ -1092,13 +1159,13 @@ def create_app(
                        "title": current.title, "date": current.date, "time": current.time}
             understood = commands.understood_move(
                 {"title": current.title, "date": current.date, "time": current.time}, lines)
-            return remember(member, "move", details, understood)
+            return remember(member, "move", details, understood, typed)
         if name == "cancel_booking":
             current = target_booking(member, arguments, "date", "title", "time")
             details = {"booking_id": current.id, "snapshot": snapshot_of(current), "title": current.title,
                        "date": current.date, "time": current.time,
                        "members": list(current.members), "things": list(current.things)}
-            return remember(member, "cancel", details, commands.understood_cancel(details))
+            return remember(member, "cancel", details, commands.understood_cancel(details), typed)
         raise commands.Unclear(commands.refusal_text("The agent picked something it cannot do"))
 
     @app.post("/commands", response_model=CommandAnswer, responses={
@@ -1107,11 +1174,18 @@ def create_app(
         503: {"description": "The agent could not be reached, or the command could not be prepared. Nothing was sent."},
     })
     def command(body: CommandIn, member: Member = Depends(signed_in)) -> CommandAnswer | JSONResponse:
+        typed = body.text
+        if body.proposal is not None:
+            # A correction goes to the model as the Member's own words: what they asked for, then the change.
+            typed = f"{waiting_proposal(body.proposal, member).typed}\nCorrection: {body.text}"
+            if len(typed) > 4 * commands.COMMAND_LIMIT:
+                return CommandAnswer(answer=commands.refusal_text("Too many changes. Cancel and say it all again"),
+                                     refused=True)
         with connect() as db:
             members = [(row["id"], row["name"]) for row in db.execute(f"SELECT id, name FROM {MEMBERS}").fetchall()]
             things = [row["name"] for row in db.execute(f"SELECT name FROM {THINGS}").fetchall()]
         try:
-            masked = commands.mask(body.text, members, things, me=(member.id, member.name))
+            masked = commands.mask(typed, members, things, me=(member.id, member.name))
         except commands.MaskingFailed:
             return unavailable("The command could not be prepared for the agent")
         request = commands.request_body(command_model, masked.text, datetime.date.today(), masked.me)
@@ -1125,7 +1199,14 @@ def create_app(
             return unavailable("The agent is not available right now")
         try:
             name, arguments = commands.parse_reply(reply)
-            return handle_command(member, name, arguments, masked)
+            answer = handle_command(member, name, arguments, masked, typed)
+            if body.proposal is not None and answer.proposal is not None:
+                # The new proposal takes the old one's place. If the old one was used meanwhile, the new one goes too.
+                with proposals_lock:
+                    if proposals.pop(body.proposal, None) is None:
+                        del proposals[answer.proposal.id]
+                        return CommandAnswer(answer=commands.refusal_text("That proposal was already used"), refused=True)
+            return answer
         except commands.Unclear as unclear:
             return CommandAnswer(answer=unclear.message, refused=True)
         except Exception:  # an odd reply must never be a server error; nothing has been written by now
@@ -1209,6 +1290,28 @@ def create_app(
         finally:
             admission.leave()
         return JSONResponse(content={"text": text})
+
+    @app.get("/speech", responses={401: {"description": "Not signed in."}})
+    def speech_available(member: Member = Depends(signed_in)) -> JSONResponse:
+        """Whether this laptop can speak replies itself."""
+        return JSONResponse(content={"available": speaker.available()})
+
+    @app.post("/speech", response_class=Response, responses={
+        200: {"content": {"audio/wav": {}}},
+        401: {"description": "Not signed in."},
+        503: {"description": "The laptop's voice is not set up, or is busy."},
+    })
+    def speak_reply(body: SpeechIn, member: Member = Depends(signed_in)) -> Response:
+        """A reply as sound, made on this laptop. Neither the text nor the sound is kept."""
+        if not speaking.enter():
+            return JSONResponse(status_code=503, content={"detail": "The laptop's voice is busy."})
+        try:
+            sound = speaker(body.text)
+        except speech.SpeechUnavailable as problem:
+            return JSONResponse(status_code=503, content={"detail": str(problem)})
+        finally:
+            speaking.leave()
+        return Response(content=sound, media_type="audio/wav", headers={"Cache-Control": "no-store"})
 
     @app.get("/ca.crt", include_in_schema=False, responses={404: {"description": "No certificate made yet."}})
     def ca_certificate() -> Response:
