@@ -9,8 +9,8 @@ cryptography==48.0.1
 # Typed commands: tracing of the masked model calls, and reading bookings-api/.env.
 langfuse==5.3.0
 python-dotenv==1.2.4
-# Voice: phones record, and the laptop turns the recording into text with # Replies are spoken with Kokoro when its files are in ../voice-try/models (see voice-try/README.md).
+# Voice: phones record, and the laptop turns the recording into text with faster-whisper's base.en (in the local cache).
+# Replies are spoken with Kokoro when its files are in ../voice-try/models (see voice-try/README.md).
 kokoro-onnx==0.6.1
-faster-whisper's base.en (in the local cache).
 faster-whisper==1.2.1
 av==19.1.0  # PyAV: reads the phone's recording (faster-whisper needs it too)
