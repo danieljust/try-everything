@@ -356,11 +356,11 @@ A Member types a command in plain English, in the week view's **Ask the agent** 
 - **Create, move and cancel** come back as a proposal: the understood change, with an id. **Confirm** makes it and **Cancel** discards it. A proposal belongs to the Member who asked for it, works once, and expires after 5 minutes. A move shows each change as it was and as it will be (`members Alice -> Alice, Bob`). Moves add or remove Members and Things, and a move that changes nothing, ends after midnight, adds someone already in, removes someone not in, or leaves no Member is refused before a proposal is made. A proposal remembers the Booking as it was; if it has changed when Confirm is pressed, nothing is done. Confirming runs the same code as the booking routes, so permissions and clashes are checked again, and a refusal names who or what is busy.
 - A create that names no Member books for the Member typing, who is also included when the command says 'with' someone. The model sees only a placeholder for that Member, never their name.
 - A person who is not a Member ("lunch with Trevor") is a guest: the create keeps them out of the Members and names them in the title (**Lunch with Trevor**). It is booked for the Member typing unless other Members are named. They are not added to the Member list.
-- If several Bookings match, the agent asks which one, with their times.
+- Something that is not on the list of Things (a newspaper) does not stop a new Booking: it is left out of the Things and named in the title. A move that adds or removes an unlisted thing is still refused.\n- If several Bookings match, the agent asks which one, with their times.
 - The model is shown only the masked command, and it answers with one tool call (create, move, cancel, list, or cannot help). The backend finds the Booking, checks it, and writes every reply. Booking data, listings and results are never sent to the model.
 - A correction is `POST /commands` with `{"text": ..., "proposal": id}`. The model is sent the words that asked for the proposal, then the correction; no booking data. A new proposal replaces the old one, and anything else leaves it waiting.
 - The routes are `POST /commands` with `{"text": ...}`, which answers with either `answer` or `proposal` (`id` and `understood`), then `POST /commands/{id}/confirm` and `POST /commands/{id}/cancel`. All need a signed-in Member.
-- Each command makes one request to the router. A router that is down, a model answer that cannot be read, an unknown name (other than a guest in a new booking) or a command over 500 characters is refused with a clear message, and nothing changes.
+- Each command makes one request to the router. A router that is down, a model answer that cannot be read, an unknown name (other than a guest or an unlisted thing in a new booking) or a command over 500 characters is refused with a clear message, and nothing changes.
 
 **The router.** The model is reached through the FreeLLMAPI router that the voice app uses (`../voice-try/README.md`). Start FreeLLMAPI, then set `FREELLMAPI_API_KEY` to its unified key. `ROUTER_URL` defaults to `http://127.0.0.1:3001/v1/chat/completions` and `COMMAND_MODEL` to `auto:voice`, the same chain the voice app uses. The model also gets today's date and weekday, so it can work out "Friday".
 
@@ -373,6 +373,28 @@ A Member types a command in plain English, in the week view's **Ask the agent** 
 **Settings.** The backend reads `bookings-api/.env` when it starts, if the file is there, and the real environment wins over it. `BOOKINGS_ENV_FILE` points it at another file. Proposals are kept in memory, so a restart drops them, and nothing is changed by a dropped proposal.
 
 ## Phones on home Wi-Fi
+
+### Start or restart, once set up
+
+From this folder. The router must be running for voice and typed commands (see [Typed commands](#typed-commands)).
+
+```bash
+./start_lan.sh
+```
+
+To restart, for example after the code changes, press Ctrl-C in the server's Terminal window and run it again. If you cannot find that window, this stops whatever is listening on port 8443 and starts the server:
+
+```bash
+kill $(lsof -ti tcp:8443 -sTCP:LISTEN) 2>/dev/null; sleep 2; ./start_lan.sh
+```
+
+Then reload the page on the phone. If `start_lan.sh` says the address is no longer on this computer (the Wi-Fi address changed), make a new certificate for the current one, then start:
+
+```bash
+./make_certificate.sh "$(ipconfig getifaddr en0)" "$(scutil --get LocalHostName).local" && ./start_lan.sh
+```
+
+The first time, follow the steps below.
 
 Phones reach the server over https on the home Wi-Fi, with a certificate this laptop makes for itself. Browsers allow the microphone only on https pages, so Talk needs this set-up. Nothing goes to the internet: the certificate authority (CA) is made and kept on this laptop.
 

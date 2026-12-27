@@ -447,6 +447,24 @@ def test_a_guest_the_model_names_only_in_the_title_is_restored(app_client, stand
     assert "Trevor" not in stand_in.sent_text()
 
 
+@pytest.mark.parametrize("typed, title, things, booked_title, booked_things", [
+    ("newspaper reading at 1 pm", "Reading newspaper", ["paper"], "Reading newspaper", []),
+    ("newspaper reading at 1 pm", "Reading session", ["paper"], "Reading session with newspaper", []),
+    ("1 pm reading with paper and the car", "Reading", ["paper", "car"], "Reading with paper", ["car"]),
+    ("reading at 1 pm", "Reading", ["paper"], "Reading", []),
+], ids=["already-in-title", "part-of-a-word", "beside-a-real-thing", "not-typed"])
+def test_something_not_on_the_list_of_things_does_not_stop_a_booking(app_client, stand_in, typed, title, things,
+                                                                     booked_title, booked_things):
+    token = sign_in(app_client)
+    stand_in.answer = tool("create_booking", {"date": FUTURE, "time": "13:00", "title": title, "things": things})
+
+    proposal = ask(app_client, typed, token).json()["proposal"]
+    app_client.post(f"/commands/{proposal['id']}/confirm", headers=bearer(token))
+
+    booked = bookings_on(app_client, token)[0]
+    assert (booked["title"], booked["things"]) == (booked_title, booked_things)
+
+
 def correct(test_client, text, proposal, token):
     return test_client.post("/commands", json={"text": text, "proposal": proposal}, headers=bearer(token))
 

@@ -8,6 +8,7 @@ import hmac
 import json
 import math
 import os
+import re
 import secrets
 import sqlite3
 import threading
@@ -1101,6 +1102,28 @@ def create_app(
             title = f"{title.strip()} with {' and '.join(unnamed)}"
         return {**arguments, "title": title, "members": [name for name in members if name not in guests]}
 
+    def with_unlisted_things_in_title(arguments: dict, typed: str) -> dict:
+        """Something that is not on the list of Things, such as a newspaper, does not stop a new Booking: it is taken
+        out of the Things, and the title names it. A thing the command itself does not hold is only taken out.
+        """
+        things, title = arguments.get("things"), arguments.get("title")
+        if not isinstance(things, list) or not isinstance(title, str):
+            return arguments
+        with connect() as db:
+            unlisted = [name for name in things
+                        if isinstance(name, str) and name.strip() and lookup(db, THINGS, [name])[1] is not None]
+        if not unlisted:
+            return arguments
+        unnamed = []
+        for name in unlisted:
+            # The whole word typed, so that "paper" taken from "newspaper" is named as "newspaper".
+            found = re.search(rf"\w*{re.escape(name.strip())}\w*", typed, re.IGNORECASE)
+            if found and found[0].casefold() not in title.casefold():
+                unnamed.append(found[0])
+        if unnamed:
+            title = f"{title.strip()} with {' and '.join(dict.fromkeys(unnamed))}"
+        return {**arguments, "title": title, "things": [name for name in things if name not in unlisted]}
+
     def handle_command(member: Member, name: str, arguments: dict, masked: commands.Masked,
                        typed: str) -> CommandAnswer:
         arguments = commands.canonical_times(commands.restore_arguments(arguments, masked))  # real words go back here
@@ -1111,6 +1134,7 @@ def create_app(
             return CommandAnswer(answer=commands.list_text(day, list_bookings(day, day, member)))
         if name == "create_booking":
             arguments = with_guests_in_title(arguments, typed)
+            arguments = with_unlisted_things_in_title(arguments, typed)
             if not arguments.get("members"):  # nobody named: the Member typing books it for themselves
                 arguments = {**arguments, "members": [member.name]}
             try:
