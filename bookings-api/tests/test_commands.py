@@ -101,7 +101,7 @@ def ask(test_client, text, token):
 
 
 def bookings_on(test_client, token, day=FUTURE):
-    return test_client.get("/bookings", params={"date": day}, headers=bearer(token)).json()
+    return test_client.get("/bookings", params={"dayFrom": day, "dayTo": day}, headers=bearer(token)).json()
 
 
 def create_direct(test_client, token, **fields):
@@ -406,15 +406,121 @@ def test_someone_elses_booking_is_refused_before_any_proposal(app_client, stand_
 # --- the model's mistakes and outages change nothing ---
 
 
-def test_an_unknown_member_name_is_explained_and_nothing_changes(app_client, stand_in):
+def test_a_name_the_command_does_not_hold_is_refused_and_nothing_changes(app_client, stand_in):
     token = sign_in(app_client)
     stand_in.answer = tool("create_booking", {"date": FUTURE, "time": "12:00", "title": "Lunch", "members": ["Carol"]})
 
-    reply = ask(app_client, "lunch with carol", token)
+    reply = ask(app_client, "lunch at noon", token)
 
     assert reply.json()["proposal"] is None
     assert "Carol" in reply.json()["answer"]
     assert bookings_on(app_client, token) == []
+
+
+@pytest.mark.parametrize("title, members, booked_title, booked_for", [
+    ("Lunch", ["Trevor"], "Lunch with Trevor", ["Alice"]),
+    ("Lunch with Trevor", ["Trevor"], "Lunch with Trevor", ["Alice"]),
+    ("Lunch", ["Bob", "Trevor"], "Lunch with Trevor", ["Bob"]),
+], ids=["only-a-guest", "already-in-title", "member-and-guest"])
+def test_a_guest_is_named_in_the_title_and_not_made_a_member(app_client, stand_in, title, members, booked_title,
+                                                             booked_for):
+    token = sign_in(app_client)
+    stand_in.answer = tool("create_booking", {"date": FUTURE, "time": "13:00", "title": title, "members": members})
+
+    proposal = ask(app_client, "Book 1 pm for lunch with Trevor and bob", token).json()["proposal"]
+    app_client.post(f"/commands/{proposal['id']}/confirm", headers=bearer(token))
+
+    booked = bookings_on(app_client, token)[0]
+    assert (booked["title"], booked["members"]) == (booked_title, booked_for)
+    assert app_client.get("/members", headers=bearer(token)).json() == ["Alice", "Bob"]
+
+
+def test_a_guest_the_model_names_only_in_the_title_is_restored(app_client, stand_in):
+    token = sign_in(app_client)
+    stand_in.answer = tool_with_placeholders("create_booking", lambda found: {
+        "date": FUTURE, "time": "13:00", "title": f"Lunch with {found[0]}", "members": [],
+    })
+
+    proposal = ask(app_client, "Book 1 pm for lunch with Trevor", token).json()["proposal"]
+
+    assert "Book 'Lunch with Trevor'" in proposal["understood"] and "for Alice," in proposal["understood"]
+    assert "Trevor" not in stand_in.sent_text()
+
+
+@pytest.mark.parametrize("typed, title, things, booked_title, booked_things", [
+    ("newspaper reading at 1 pm", "Reading newspaper", ["paper"], "Reading newspaper", []),
+    ("newspaper reading at 1 pm", "Reading session", ["paper"], "Reading session with newspaper", []),
+    ("1 pm reading with paper and the car", "Reading", ["paper", "car"], "Reading with paper", ["car"]),
+    ("reading at 1 pm", "Reading", ["paper"], "Reading", []),
+], ids=["already-in-title", "part-of-a-word", "beside-a-real-thing", "not-typed"])
+def test_something_not_on_the_list_of_things_does_not_stop_a_booking(app_client, stand_in, typed, title, things,
+                                                                     booked_title, booked_things):
+    token = sign_in(app_client)
+    stand_in.answer = tool("create_booking", {"date": FUTURE, "time": "13:00", "title": title, "things": things})
+
+    proposal = ask(app_client, typed, token).json()["proposal"]
+    app_client.post(f"/commands/{proposal['id']}/confirm", headers=bearer(token))
+
+    booked = bookings_on(app_client, token)[0]
+    assert (booked["title"], booked["things"]) == (booked_title, booked_things)
+
+
+def correct(test_client, text, proposal, token):
+    return test_client.post("/commands", json={"text": text, "proposal": proposal}, headers=bearer(token))
+
+
+def lunch_at(time):
+    return tool("create_booking", {"date": FUTURE, "time": time, "title": "Lunch", "members": []})
+
+
+def test_a_correction_replaces_the_proposal_and_sends_only_what_was_typed(app_client, stand_in):
+    token = sign_in(app_client)
+    stand_in.answer = lunch_at("12:00")
+    first = ask(app_client, "lunch with Trevor at noon", token).json()["proposal"]["id"]
+    stand_in.answer = lunch_at("14:00")
+
+    second = correct(app_client, "make it 2 pm", first, token).json()["proposal"]
+
+    sent = stand_in.bodies[-1]["messages"][-1]["content"]
+    assert "at noon\nCorrection: make it 2 pm" in sent and "Trevor" not in sent
+    assert "14:00" in second["understood"]
+    assert app_client.post(f"/commands/{first}/confirm", headers=bearer(token)).status_code == 404
+    app_client.post(f"/commands/{second['id']}/confirm", headers=bearer(token))
+    assert [booking["time"] for booking in bookings_on(app_client, token)] == ["14:00"]
+
+
+def test_a_name_at_the_end_of_the_request_does_not_swallow_the_correction(app_client, stand_in):
+    token = sign_in(app_client)
+    stand_in.answer = lunch_at("13:00")
+    first = ask(app_client, "Book 1 pm for lunch with Trevor", token).json()["proposal"]["id"]
+
+    correct(app_client, "make it 2 pm", first, token)
+
+    sent = stand_in.bodies[-1]["messages"][-1]["content"]
+    assert ">\nCorrection: make it 2 pm" in sent and "Trevor" not in sent
+
+
+def test_an_unclear_correction_leaves_the_proposal_waiting(app_client, stand_in):
+    token = sign_in(app_client)
+    stand_in.answer = lunch_at("12:00")
+    first = ask(app_client, "lunch at noon", token).json()["proposal"]["id"]
+    stand_in.answer = tool("cannot_help", {})
+
+    reply = correct(app_client, "purple elephants", first, token).json()
+
+    assert reply["refused"] and reply["proposal"] is None
+    assert bookings_on(app_client, token) == []
+    assert app_client.post(f"/commands/{first}/confirm", headers=bearer(token)).status_code == 200
+
+
+def test_only_the_member_can_correct_their_proposal(app_client, stand_in):
+    alice = sign_in(app_client)
+    bob = sign_in(app_client, "Bob")
+    stand_in.answer = lunch_at("12:00")
+    first = ask(app_client, "lunch at noon", alice).json()["proposal"]["id"]
+
+    assert correct(app_client, "make it 2 pm", first, bob).status_code == 404
+    assert len(stand_in.bodies) == 1
 
 
 def test_a_bad_date_from_the_model_is_explained_and_nothing_changes(app_client, stand_in):

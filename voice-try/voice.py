@@ -272,7 +272,7 @@ def add_booking(date: str, time: str, title: str, duration: int | None = None) -
 
 def list_bookings(date: str) -> str:
     """Read one day's bookings from the backend, which returns them in time order."""
-    bookings = bookings_api("/bookings?" + urllib.parse.urlencode({"date": date}))
+    bookings = bookings_api("/bookings?" + urllib.parse.urlencode({"dayFrom": date, "dayTo": date}))
     try:
         if not isinstance(bookings, list):  # or an odd reply would read as an empty day
             raise TypeError("not a list")

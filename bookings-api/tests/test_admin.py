@@ -131,7 +131,7 @@ def test_an_admin_session_gives_no_member_access(tmp_path):
     with TestClient(create_app(db_path=tmp_path / "a.db"), client=("127.0.0.1", 50000)) as client:
         admin_login(client)
 
-        assert client.get("/bookings", params={"date": TOMORROW}).status_code == 401
+        assert client.get("/bookings", params={"dayFrom": TOMORROW, "dayTo": TOMORROW}).status_code == 401
         assert client.get("/members").status_code == 401
         assert client.get("/me").status_code == 401
 
@@ -298,7 +298,7 @@ def test_renaming_a_member_shows_their_past_bookings_under_the_new_name(tmp_path
         assert "Robert" in names and "Bob" not in names
         with TestClient(create_app(db_path=tmp_path / "admin.db"), client=("127.0.0.1", 50000)) as member_client:
             member_sign_in(member_client, "Alice")
-            day = member_client.get("/bookings", params={"date": YESTERDAY}).json()
+            day = member_client.get("/bookings", params={"dayFrom": YESTERDAY, "dayTo": YESTERDAY}).json()
             assert [b["members"] for b in day] == [["Robert"]]
     finally:
         close(client)
@@ -495,7 +495,7 @@ def test_a_member_with_only_past_bookings_can_be_deleted_and_those_still_list(tm
 
         with TestClient(create_app(db_path=tmp_path / "admin.db"), client=("127.0.0.1", 50000)) as member_client:
             member_sign_in(member_client, "Alice")
-            day = member_client.get("/bookings", params={"date": YESTERDAY}).json()
+            day = member_client.get("/bookings", params={"dayFrom": YESTERDAY, "dayTo": YESTERDAY}).json()
             assert [(b["title"], b["members"]) for b in day] == [("Old dentist", ["Bob"])]
     finally:
         close(client)

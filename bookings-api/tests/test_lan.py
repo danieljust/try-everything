@@ -96,7 +96,7 @@ def test_the_week_view_and_sign_in_work_from_the_lan(tmp_path):
         assert phone.get("/").status_code == 200
         reply = phone.post("/login", json={"member": "Alice", "pin": "246810"})
         assert reply.status_code == 200
-        assert phone.get("/bookings", params={"date": "2030-01-01"}).status_code == 200
+        assert phone.get("/bookings", params={"dayFrom": "2030-01-01", "dayTo": "2030-01-01"}).status_code == 200
 
 
 # The default PIN: a Member who still has 1234 signs in only on the laptop, and a session made on the laptop stops
@@ -124,10 +124,10 @@ def test_a_wrong_pin_from_a_phone_is_still_just_wrong(tmp_path):
 def test_an_existing_session_on_the_default_pin_stops_working_from_a_phone(tmp_path):
     with client_from(tmp_path, LAPTOP) as laptop:
         token = laptop.post("/login", json={"member": "Alice", "pin": "1234"}).json()["token"]
-        assert laptop.get("/bookings", params={"date": "2030-01-01"},
+        assert laptop.get("/bookings", params={"dayFrom": "2030-01-01", "dayTo": "2030-01-01"},
                           headers={"Authorization": f"Bearer {token}"}).status_code == 200
     with client_from(tmp_path, PHONE) as phone:
-        reply = phone.get("/bookings", params={"date": "2030-01-01"}, headers={"Authorization": f"Bearer {token}"})
+        reply = phone.get("/bookings", params={"dayFrom": "2030-01-01", "dayTo": "2030-01-01"}, headers={"Authorization": f"Bearer {token}"})
 
     assert reply.status_code == 403
     assert "admin panel" in reply.json()["detail"]

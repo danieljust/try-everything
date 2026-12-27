@@ -8,6 +8,8 @@ Each recording's size is appended to STAND_IN_RECEIVED_FILE, so a test can see t
 import os
 from pathlib import Path
 
+import numpy as np
+
 import speech
 from main import create_app
 
@@ -22,5 +24,13 @@ class StandInSpeech:
         return text
 
 
+class StandInVoice:
+    """In place of Kokoro: half a second of silence, whatever the text."""
+
+    def create(self, text: str, voice: str, lang: str):
+        return np.zeros(12_000, dtype=np.float32), 24_000
+
+
 def make_app():
-    return create_app(transcriber=StandInSpeech())
+    return create_app(transcriber=StandInSpeech(), speaker=speech.Speaker(model_factory=StandInVoice)
+                      if os.environ.get("STAND_IN_VOICE") else None)

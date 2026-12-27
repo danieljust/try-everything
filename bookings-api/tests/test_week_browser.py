@@ -628,7 +628,7 @@ def test_sign_out_clears_the_week_and_a_late_load_cannot_bring_it_back(make_page
     page.locator("#new-booking").get_by_label("Title", exact=True).fill("Left over")
 
     held = []
-    page.route(lambda url: "date=2026-12-28" in url, lambda route: held.append(route))
+    page.route(lambda url: "dayFrom=2026-12-28" in url, lambda route: held.append(route))
     page.get_by_role("button", name="Next week", exact=True).click()
     expect(page.locator("#days")).to_be_visible()
     page.get_by_role("button", name="Sign out", exact=True).click()
@@ -659,12 +659,12 @@ def test_a_failed_request_shows_a_message_and_keeps_the_old_week(make_page, serv
     expect = playwright_sync.expect
     status = page.locator("#status")
 
-    page.route(lambda url: "date=2026-12-28" in url, lambda route: route.abort())
+    page.route(lambda url: "dayFrom=2026-12-28" in url, lambda route: route.abort())
     page.get_by_role("button", name="Next week", exact=True).click()
     expect(status).to_contain_text("Cannot reach the server")
     expect(week_range(page)).to_have_text(MONDAY_21_TO_SUNDAY_27)
     expect(on_its_day(page, "Lunch with Stefan")).to_be_visible()
-    page.unroute(lambda url: "date=2026-12-28" in url)
+    page.unroute(lambda url: "dayFrom=2026-12-28" in url)
 
     page.route(lambda url: url.endswith("/bookings") and True, lambda route: route.abort())
     page.get_by_role("button", name="New booking", exact=True).click()
@@ -730,7 +730,7 @@ def test_a_delayed_old_response_cannot_replace_a_newer_week(make_page, server):
         else:
             held.append(route)  # the first answer for the week of 28 December is delayed
 
-    page.route(lambda url: "date=2026-12-28" in url, hold_first)
+    page.route(lambda url: "dayFrom=2026-12-28" in url, hold_first)
     page.get_by_role("button", name="Next week", exact=True).click()  # its answer is held back
     page.get_by_role("button", name="Previous week", exact=True).click()
     expect(week_range(page)).to_have_text(MONDAY_21_TO_SUNDAY_27)

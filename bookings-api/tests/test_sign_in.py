@@ -65,7 +65,7 @@ def test_the_cookie_alone_signs_in_booking_requests(tmp_path, sign_in):
     with TestClient(create_app(db_path=tmp_path / "b.db")) as client:
         sign_in(client)
 
-        assert client.get("/bookings", params={"date": "2026-12-24"}).status_code == 200
+        assert client.get("/bookings", params={"dayFrom": "2026-12-24", "dayTo": "2026-12-24"}).status_code == 200
         assert client.post("/bookings", json=BOOKING).status_code == 201
 
 
@@ -74,17 +74,17 @@ def test_a_bearer_token_alone_signs_in_booking_requests(tmp_path, sign_in):
         token = sign_in(client)
         client.cookies.clear()
 
-        assert client.get("/bookings", params={"date": "2026-12-24"}, headers=bearer(token)).status_code == 200
+        assert client.get("/bookings", params={"dayFrom": "2026-12-24", "dayTo": "2026-12-24"}, headers=bearer(token)).status_code == 200
         assert client.post("/bookings", json=BOOKING, headers=bearer(token)).status_code == 201
 
 
 def test_requests_without_sign_in_are_refused(tmp_path, sign_in):
     with TestClient(create_app(db_path=tmp_path / "b.db")) as client:
-        assert client.get("/bookings", params={"date": "2026-12-24"}).status_code == 401
+        assert client.get("/bookings", params={"dayFrom": "2026-12-24", "dayTo": "2026-12-24"}).status_code == 401
         assert client.post("/bookings", json=BOOKING).status_code == 401
         assert client.get("/me").status_code == 401
         sign_in(client)
-        assert client.get("/bookings", params={"date": "2026-12-24"}).json() == []
+        assert client.get("/bookings", params={"dayFrom": "2026-12-24", "dayTo": "2026-12-24"}).json() == []
 
 
 def test_an_unknown_token_or_cookie_is_refused(tmp_path):

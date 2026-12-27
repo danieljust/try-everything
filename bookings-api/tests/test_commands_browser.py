@@ -161,7 +161,8 @@ def test_every_command_control_works_in_the_browser(server, router, viewport):
             # A lookup is answered at once, with no OK asked, and changes nothing.
             page.get_by_label("Command").fill(f"what is on {FUTURE}")
             send.click()
-            expect(reply).to_contain_text("No Bookings on")
+            # The first command on a fresh server loads the name-finding model, which is slow on a busy machine.
+            expect(reply).to_contain_text("No Bookings on", timeout=30000)
             expect(page.locator("#command-proposal")).to_be_hidden()
 
             # A create is shown with what was understood; nothing is booked until Confirm.
@@ -199,6 +200,22 @@ def test_every_command_control_works_in_the_browser(server, router, viewport):
             page.get_by_label("Command").fill("router is down, lunch")
             send.click()
             expect(reply).to_contain_text("The agent is not available right now. Nothing was changed.")
+            expect(page.get_by_label("Command")).to_have_value("router is down, lunch")  # not sent, so it comes back
+
+            # Shift+Enter starts a new line; Enter sends, and the box is emptied at once, before the reply.
+            box = page.get_by_label("Command")
+            box.fill("slow what is on")
+            box.press("Shift+Enter")
+            expect(box).to_have_value("slow what is on\n")
+            sent = len(router.seen)
+            box.press("Enter")
+            expect(box).to_have_value("")
+            expect(send).to_be_disabled()
+            box.fill("again")
+            box.press("Enter")  # ignored while one command is in flight
+            expect(send).to_be_enabled(timeout=10000)
+            assert len(router.seen) == sent + 1
+            expect(box).to_have_value("again")
 
             # While a request is in flight, the command controls are switched off.
             page.get_by_label("Command").fill("slow lunch at noon")
@@ -212,11 +229,11 @@ def test_every_command_control_works_in_the_browser(server, router, viewport):
             confirm.click()
             expect(reply).to_contain_text("Booked 'Lunch'")
 
-            # A refusal shows its reason and keeps what was typed, so it can be fixed and sent again.
+            # A refusal shows its reason, and the box is emptied all the same.
             page.get_by_label("Command").fill("cancel nothing")
             send.click()
             expect(reply).to_contain_text("No Booking called 'Nothing'")
-            expect(page.get_by_label("Command")).to_have_value("cancel nothing")
+            expect(page.get_by_label("Command")).to_have_value("")
 
             # A new command takes the place of a proposal still waiting, which can no longer be confirmed here.
             page.get_by_label("Command").fill("lunch with Bob at one")

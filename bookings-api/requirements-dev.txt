@@ -4,3 +4,4 @@ httpx2
 playwright
 ruff==0.17.8
 schemathesis==4.36.5
+pytest-xdist

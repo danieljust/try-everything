@@ -68,4 +68,4 @@ def test_the_week_files_use_no_outside_addresses_and_no_framework():
 def test_the_week_page_is_public_but_the_booking_routes_still_need_a_sign_in(tmp_path):
     with TestClient(create_app(db_path=tmp_path / "week.db")) as client:
         assert client.get("/").status_code == 200
-        assert client.get("/bookings", params={"date": "2026-12-21"}).status_code == 401
+        assert client.get("/bookings", params={"dayFrom": "2026-12-21", "dayTo": "2026-12-21"}).status_code == 401

@@ -72,6 +72,7 @@
       <p id="command-reply" role="status" aria-live="polite"></p>
       <div id="command-proposal" hidden>
         <p id="command-understood"></p>
+        <p id="voice-hint" class="note" hidden>Say “yes” to confirm, “no” to cancel, or say what to change.</p>
         <p class="command-actions">
           <button type="button" id="command-confirm">Confirm</button>
           <button type="button" id="command-cancel">Cancel</button>
@@ -82,7 +83,13 @@
         <label><span class="sr-only">Command</span> <textarea name="text" rows="1" maxlength="500" required
           placeholder="Book by typing"></textarea></label>
         <button type="submit" id="command-send">Send</button>
-        <button type="button" id="talk" aria-pressed="false">Talk</button>
+        <p id="voice-status" role="status" aria-live="polite"></p>
+        <div id="voice-bars" aria-hidden="true"></div>
+        <button type="button" id="voice-exit">End voice mode</button>
+        <button type="button" id="talk" aria-label="Talk" title="Talk">
+          <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3M8 21h8"/></svg>
+          <span class="talk-label" aria-hidden="true"></span>
+        </button>
         <button type="button" id="mute-replies" aria-pressed="false">Mute replies</button>
         <p id="speech-note" hidden>Replies are shown only: no local voice reads them.</p>
       </form>
