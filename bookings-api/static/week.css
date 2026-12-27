@@ -728,14 +728,14 @@ legend {
 }
 
 #talk {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  min-height: 44px;
+  padding: 0;
   color: var(--talk-ink);
   background: var(--talk);
-}
-
-#talk[aria-pressed=true] {
-  color: var(--danger);
-  background: var(--surface);
-  border-color: var(--danger);
 }
 
 #command-send {
@@ -755,6 +755,105 @@ legend {
   margin: 0;
   color: var(--muted);
   font-size: 0.8125rem;
+}
+
+/* Voice mode: what it is doing, live bars of the microphone's level, then the two ways on: end it, or send now. */
+#voice-bars,
+#voice-status,
+#voice-exit,
+.talk-label {
+  display: none;
+}
+
+#voice-bars {
+  flex: 1 0 100%;
+  align-items: center;
+  gap: 3px;
+  height: 56px;
+  min-width: 0;
+  padding: 0 18px;
+  background: var(--surface);
+  border-radius: 28px;
+}
+
+#voice-bars span {
+  flex: 1;
+  height: 3px;
+  background: var(--talk);
+  border-radius: 2px;
+  transition: height 0.1s linear;
+}
+
+#command-form[data-phase=working] #voice-bars,
+#command-form[data-phase=speaking] #voice-bars {
+  opacity: 0.35;
+}
+
+#command-form.recording label,
+#command-form.recording #command-send,
+#command-form.recording #toggle-new {
+  display: none;
+}
+
+#command-form.recording #voice-bars {
+  display: flex;
+}
+
+#command-form.recording #voice-status {
+  display: block;
+  order: -1;
+  flex: 1 1 0;
+  margin: 0;
+  font-weight: 700;
+}
+
+#command-form.recording #mute-replies {
+  order: -1;
+}
+
+#command-form.recording #voice-exit {
+  display: block;
+  flex: 1 1 0;
+  min-height: 56px;
+  border-color: var(--field-line);
+}
+
+#command-form.recording #talk {
+  order: 1;
+  flex: 1 1 0;
+  gap: 8px;
+  width: auto;
+  min-height: 56px;
+  font-weight: 700;
+}
+
+#command-form.recording .talk-label {
+  display: inline;
+}
+
+#command-form.recording #speech-note {
+  order: 2;
+  flex-basis: 100%;
+}
+
+.talk-label::after {
+  content: "Send now";
+}
+
+#command-form[data-phase=speaking] .talk-label::after {
+  content: "Skip reply";
+}
+
+/* Reduced motion: the bars stand still, and more of them light up the louder it is. */
+@media (prefers-reduced-motion: reduce) {
+  #voice-bars span {
+    height: 14px;
+    opacity: 0.25;
+  }
+
+  #voice-bars span.lit {
+    opacity: 1;
+  }
 }
 
 #command-reply {
@@ -786,6 +885,48 @@ legend {
 #command-proposal .command-actions button {
   flex: 1;
   border-color: var(--field-line);
+}
+
+/* Phones: one roomy row, "+", the box and one round button. The button is the microphone until something is typed,
+   then Send. Mute replies belongs to voice mode, the only place replies are read aloud. */
+@media (max-width: 599px) {
+  #command-form label {
+    flex-basis: 0;
+  }
+
+  /* A long command grows the box instead of being cut off in it. */
+  #command-form textarea {
+    height: auto;
+    min-height: 44px;
+  }
+
+  #command-form textarea::placeholder {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  #command-form:not(.recording) #mute-replies {
+    display: none;
+  }
+
+  #command-form:not(.recording):has(textarea:placeholder-shown) #command-send,
+  #command-form:not(.recording):not(:has(textarea:placeholder-shown)) #talk {
+    display: none;
+  }
+
+  #command-send {
+    min-height: 44px;
+  }
+
+  #speech-note {
+    flex-basis: 100%;
+  }
+
+  #command-reply:not(:empty),
+  #command-proposal {
+    margin-bottom: 12px;
+  }
 }
 
 /* Wide screens: all seven days side by side, the selected one wide. */

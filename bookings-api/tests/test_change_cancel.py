@@ -28,7 +28,7 @@ def make(client, **kwargs):
 
 
 def shown(client, date=DAY):
-    return client.get("/bookings", params={"date": date}).json()
+    return client.get("/bookings", params={"dayFrom": date, "dayTo": date}).json()
 
 
 def notices_of(client):
@@ -597,7 +597,7 @@ def test_a_day_listing_is_read_in_one_snapshot(app, alice, tmp_path, monkeypatch
 
     monkeypatch.setattr(main, "attached", try_to_write_between_reads)
 
-    reply = alice.get("/bookings", params={"date": DAY})
+    reply = alice.get("/bookings", params={"dayFrom": DAY, "dayTo": DAY})
 
     assert reply.status_code == 200
     assert outcomes == ["locked", "locked"]

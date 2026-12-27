@@ -2,3 +2,4 @@
 pytest
 httpx2
 playwright
+pytest-xdist

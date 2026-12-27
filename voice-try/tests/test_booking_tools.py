@@ -85,7 +85,7 @@ def test_listing_asks_the_backend_for_that_day_and_reads_the_bookings_in_order(b
 
     result = run_tool("list_bookings", '{"date": "2026-12-24"}')
 
-    assert backend.requests == [("GET", "/bookings?date=2026-12-24", None)]
+    assert backend.requests == [("GET", "/bookings?dayFrom=2026-12-24&dayTo=2026-12-24", None)]
     assert result == (
         "Bookings on 2026-12-24: 09:00 Standup (30 minutes; members: Alice; things: none); "
         "12:00 Lunch with Stefan (60 minutes; members: Alice and Bob; things: car and PS5)"
