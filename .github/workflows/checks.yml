@@ -70,7 +70,8 @@ jobs:
       - name: Bookings tests
         if: success() || failure()
         working-directory: bookings-api
-        run: .venv/bin/pytest -q -rfEs --junitxml="$RUNNER_TEMP/bookings.xml"
+        # One at a time here: the runner has too few cores for pytest.ini's six processes, and voice tests time out.
+        run: .venv/bin/pytest -q -rfEs -n 0 --junitxml="$RUNNER_TEMP/bookings.xml"
 
       - name: Voice app tests
         if: success() || failure()
